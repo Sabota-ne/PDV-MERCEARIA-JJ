@@ -1,13 +1,14 @@
 // PDV Pro — Service Worker
 // Cache todas as dependências CDN para funcionar offline
 
-const CACHE = 'pdv-pro-v1';
+const CACHE = 'pdv-pro-v2';
 
 const RECURSOS = [
   '/',
   '/index.html',
   'https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js',
   'https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js',
+  'https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js',
   'https://unpkg.com/react@17/umd/react.production.min.js',
   'https://unpkg.com/react-dom@17/umd/react-dom.production.min.js',
   'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js',

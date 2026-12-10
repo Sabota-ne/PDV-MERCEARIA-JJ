@@ -591,6 +591,18 @@ function calcLiquido(valor, forma, taxas) {
   return Math.round(valor * (1 - t / 100) * 100) / 100;
 }
 
+// ── FASE 2 (dinheiro) ───────────────────────────────────────────────
+// Arredonda estoque para 2 casas decimais: produtos vendidos por parte
+// precisam de decimal, mas não do acúmulo (ex.: 60,96969696969697).
+function r2e(n) { return Math.round(Number(n || 0) * 100) / 100; }
+// Custo congelado no item da venda (Fase 2): usa o valor gravado na venda
+// quando existir; só usa o catálogo atual como fallback (vendas antigas).
+function custoItem(i, prod) { return (i.custo ?? prod?.custo ?? 0); }
+// Categoria congelada no item da venda (Fase 2), mesmo fallback.
+function catItem(i, prod) {
+  return (((i.categoria ?? prod?.categoria ?? "Sem categoria") + "").trim() || "Sem categoria");
+}
+
 function today() {
   return new Date().toISOString().split("T")[0];
 }
@@ -1762,7 +1774,16 @@ if (!busca.trim()) return true;
     }));
     const venda = {
       id, data: new Date().toISOString(),
-      itens: carrinho.map((i) => ({ id: i._prodId || i.id, nome: i.nome, qty: i.qty, preco: i.preco })),
+      // FASE 2: congela custo e categoria do catálogo no item da venda.
+      // Para avulso (sem produto no catálogo) usa o custo digitado e "Avulso".
+      itens: carrinho.map((i) => {
+        const prod = data.produtos.find((p) => p.id === (i._prodId || i.id));
+        return {
+          id: i._prodId || i.id, nome: i.nome, qty: i.qty, preco: i.preco,
+          custo: i.avulso ? (Number(i.custo) || 0) : (prod?.custo ?? i.custo ?? 0),
+          categoria: i.avulso ? "Avulso" : catItem(i, prod),
+        };
+      }),
       subtotal, desconto: Number(desconto), total: totalComDesc, liquido, taxaValor,
       pagamento: pagamentoPrincipal,   // string para compat com relatórios legados
       pagamentos: pgtos,               // array completo (nova estrutura)
@@ -1773,7 +1794,7 @@ if (!busca.trim()) return true;
         const itensDoP = carrinho.filter((i) => (i._prodId || i.id) === p.id && !i.avulso);
         if (!itensDoP.length) return p;
         const totalDeducao = itensDoP.reduce((s, i) => s + (i._deducaoEstoque || 1) * i.qty, 0);
-        return { ...p, estoque: Math.max(0, p.estoque - totalDeducao) };
+        return { ...p, estoque: r2e(Math.max(0, p.estoque - totalDeducao)) };
       });
       let novoFiado = d.fiado;
       let novosClientes = d.clientes;
@@ -2086,7 +2107,7 @@ if (!busca.trim()) return true;
                 <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6, lineHeight: 1.3 }}>{p.nome}</div>
                 <div style={{ fontSize: 16, fontWeight: 700, color: "#4f8ef7" }}>{fmt(p.preco)}</div>
                 <div style={{ fontSize: 11, color: "#6b7499", marginTop: 3 }}>
-                  Estoque: {p.variante?.ativo && p.variante.labelBase ? `${p.estoque} ${p.variante.labelBase}` : p.estoque}
+                  Estoque: {p.variante?.ativo && p.variante.labelBase ? `${r2e(p.estoque)} ${p.variante.labelBase}` : r2e(p.estoque)}
                 </div>
                 {p.variante?.ativo && <div style={{ fontSize: 10, color: "#f0b429", marginTop: 3, fontWeight: 600 }}>🔀 {p.variante.label} disponível</div>}
               </div>
@@ -2377,7 +2398,7 @@ function AbaEstoque({ data, update }) {
           quantidade: Number(form._varQtd), labelBase: form._varLabelBase.trim() }
       : null;
     const base = { nome: form.nome, preco: Number(form.preco), custo: Number(form.custo),
-      estoque: Number(form.estoque), estoqueMin: Number(form.estoqueMin) || 0,
+      estoque: r2e(Number(form.estoque)), estoqueMin: Number(form.estoqueMin) || 0,
       categoria: form.categoria, barcode: form.barcode, imagem: form.imagem,
       codigo: form.codigo, variante: varianteObj };
     update((d) => {
@@ -2480,7 +2501,7 @@ function AbaEstoque({ data, update }) {
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10, borderTop: "1px solid #22263a", paddingTop: 8 }}>
                 <div style={{ display: "flex", gap: 14, fontSize: 12 }}>
-                  <span>Estoque: <strong style={{ color: p.estoqueMin > 0 && p.estoque <= p.estoqueMin ? (p.estoque === 0 ? "#e05260" : "#f0b429") : "#22c97a" }}>{p.estoque}</strong></span>
+                  <span>Estoque: <strong style={{ color: p.estoqueMin > 0 && p.estoque <= p.estoqueMin ? (p.estoque === 0 ? "#e05260" : "#f0b429") : "#22c97a" }}>{r2e(p.estoque)}</strong></span>
                   {p.estoqueMin > 0 && <span style={{ fontSize: 10, color: "#6b7499" }}>mín. {p.estoqueMin}</span>}
                   {p.estoqueMin > 0 && p.estoque <= p.estoqueMin && p.estoque > 0 && <span style={{ fontSize: 10, fontWeight: 700, color: "#f0b429" }}>⚠️ baixo</span>}
                   {p.estoque === 0 && <span style={{ fontSize: 10, fontWeight: 700, color: "#e05260" }}>🔴 zerado</span>}
@@ -2763,7 +2784,7 @@ function AbaPerdas({ data, update }) {
         data: new Date().toISOString()
       };
       const novosProdutos = d.produtos.map(p =>
-        p.id === produto.id ? { ...p, estoque: Math.max(0, p.estoque - Number(form.qty)) } : p
+        p.id === produto.id ? { ...p, estoque: r2e(Math.max(0, p.estoque - Number(form.qty))) } : p
       );
       return {
         ...d,
@@ -2781,7 +2802,7 @@ function AbaPerdas({ data, update }) {
       ...d,
       perdas: (d.perdas || []).filter(p => p.id !== perda.id),
       produtos: d.produtos.map(p =>
-        p.id === perda.produtoId ? { ...p, estoque: p.estoque + perda.qty } : p
+        p.id === perda.produtoId ? { ...p, estoque: r2e(p.estoque + perda.qty) } : p
       ),
     }));
     setConfirmCancelarPerda(null);
@@ -3009,7 +3030,7 @@ function AbaFiado({ data, update }) {
       const venda = d.vendas?.find(v => v.id === fiado.vendaId);
       const novosProdutos = venda ? d.produtos.map((p) => {
         const item = (venda.itens || []).find(i => i.id === p.id);
-        return item ? { ...p, estoque: p.estoque + item.qty } : p;
+        return item ? { ...p, estoque: r2e(p.estoque + item.qty) } : p;
       }) : d.produtos;
       // Marca o fiado como cancelado
       const novosFiado = d.fiado.map(f =>
@@ -3295,10 +3316,10 @@ function AbaRelatorios({ data, update }) {
   vendas.forEach((v) => {
     (v.itens || []).forEach((i) => {
       const prod = data.produtos.find(p => p.id === i.id);
-      const cat = (prod?.categoria || "Sem categoria").trim();
+      const cat = catItem(i, prod);
       if (!porCategoria[cat]) porCategoria[cat] = { vendido: 0, custo: 0, receita: 0 };
       porCategoria[cat].receita += i.qty * i.preco;
-      porCategoria[cat].custo   += i.qty * (prod?.custo || 0);
+      porCategoria[cat].custo   += i.qty * custoItem(i, prod);
       porCategoria[cat].vendido += i.qty;
     });
   });
@@ -3324,7 +3345,7 @@ function AbaRelatorios({ data, update }) {
     if (!prodMetrics[i.id]) return;
     prodMetrics[i.id].qtyVendida += i.qty;
     prodMetrics[i.id].totalVendido += i.qty * i.preco;
-    prodMetrics[i.id].lucroGerado += i.qty * (i.preco - (prodMetrics[i.id].custo || 0));
+    prodMetrics[i.id].lucroGerado += i.qty * (i.preco - custoItem(i, prodMetrics[i.id]));
     if (!prodMetrics[i.id].ultimaVenda || v.data > prodMetrics[i.id].ultimaVenda)
       prodMetrics[i.id].ultimaVenda = v.data;
   }));
@@ -3388,7 +3409,7 @@ function AbaRelatorios({ data, update }) {
         let estoque = p.estoque;
         if (antigo) estoque += antigo.qty;
         if (novo)   estoque -= novo.qty;
-        return { ...p, estoque: Math.max(0, estoque) };
+        return { ...p, estoque: r2e(Math.max(0, estoque)) };
       });
       const vendaEditada = { ...editarVenda, itens: editForm.itens, pagamento: editForm.pagamento,
         desconto: Number(editForm.desconto), subtotal, total: totalComDesc, liquido, taxaValor,
@@ -3796,7 +3817,7 @@ function AbaRelatorios({ data, update }) {
                   // Devolve estoque
                   const novosProdutos = d.produtos.map(p => {
                     const item = (venda.itens || []).find(i => i.id === p.id);
-                    return item ? { ...p, estoque: p.estoque + item.qty } : p;
+                    return item ? { ...p, estoque: r2e(p.estoque + item.qty) } : p;
                   });
                   // Se era fiado: desconta saldo do cliente e marca fiado como cancelado
                   let novosClientes = d.clientes;
@@ -4151,7 +4172,7 @@ function AbaGiroEstoque({ data }) {
                   {p.categoria && <div style={{ fontSize: 10, color: "#6b7499" }}>{p.categoria}</div>}
                 </td>
                 <td style={{ fontWeight: 700, color: p.estoque === 0 ? "#e05260" : p.estoqueMin > 0 && p.estoque <= p.estoqueMin ? "#f0b429" : "#22c97a" }}>
-                  {p.estoque}
+                  {r2e(p.estoque)}
                 </td>
                 <td style={{ color: p.vendido > 0 ? "#e8eaf0" : "#6b7499" }}>
                   {p.vendido > 0 ? p.vendido : "-"}
@@ -4190,9 +4211,9 @@ function AbaCategorias({ data }) {
   vendas.forEach(v => {
     (v.itens || []).forEach(i => {
       const prod = (data.produtos || []).find(p => p.id === i.id);
-      const cat = (prod?.categoria || "Sem categoria").trim();
+      const cat = catItem(i, prod);
       if (!cats[cat]) cats[cat] = { vendido: 0, custo: 0, lucro: 0, qtd: 0 };
-      const custo = (prod?.custo || 0) * i.qty;
+      const custo = custoItem(i, prod) * i.qty;
       const total = i.preco * i.qty;
       cats[cat].vendido += total;
       cats[cat].custo   += custo;
@@ -4531,7 +4552,7 @@ function AbaCompras({ data, update }) {
         // 1) Reverte estoque da compra original
         let prods = d.produtos.map((p) => {
           const item = (editandoCompra.itens || []).find(i => i.id === p.id);
-          return item ? { ...p, estoque: Math.max(0, p.estoque - item.qty) } : p;
+          return item ? { ...p, estoque: r2e(Math.max(0, p.estoque - item.qty)) } : p;
         });
         // 2) Aplica estoque da nova versão com custo médio
         prods = prods.map((p) => {
@@ -4541,7 +4562,7 @@ function AbaCompras({ data, update }) {
           const custoMedio = totalQtd > 0
             ? (p.estoque * (p.custo||0) + item.qty * (item.custo||p.custo||0)) / totalQtd
             : (item.custo || p.custo || 0);
-          return { ...p, estoque: p.estoque + item.qty, custo: Math.round(custoMedio * 100) / 100 };
+          return { ...p, estoque: r2e(p.estoque + item.qty), custo: Math.round(custoMedio * 100) / 100 };
         });
         const novaTotal = itens.reduce((s, i) => s + i.qty * (i.custo || 0), 0);
         return {
@@ -4566,7 +4587,7 @@ function AbaCompras({ data, update }) {
         const custoMedio = totalQtd > 0
           ? (estoqueAtual * custoAtual + item.qty * novoCusto) / totalQtd
           : novoCusto;
-        return { ...p, estoque: p.estoque + item.qty, custo: Math.round(custoMedio * 100) / 100 };
+        return { ...p, estoque: r2e(p.estoque + item.qty), custo: Math.round(custoMedio * 100) / 100 };
       });
       const novaCompra = {
         id, data: new Date().toISOString(),
@@ -4586,7 +4607,7 @@ function AbaCompras({ data, update }) {
       // Cancela a compra: subtrai do estoque o que havia sido adicionado
       const novosProdutos = d.produtos.map((p) => {
         const item = (compra.itens || []).find((i) => i.id === p.id);
-        return item ? { ...p, estoque: Math.max(0, p.estoque - item.qty) } : p;
+        return item ? { ...p, estoque: r2e(Math.max(0, p.estoque - item.qty)) } : p;
       });
       return {
         ...d,
@@ -4920,7 +4941,7 @@ function AbaCompras({ data, update }) {
                           onMouseLeave={e => e.currentTarget.style.background = ""}
                         >
                           <span>{p.nome}</span>
-                          <span style={{ color: "#6b7499", fontSize: 11 }}>Estoque: {p.estoque}</span>
+                          <span style={{ color: "#6b7499", fontSize: 11 }}>Estoque: {r2e(p.estoque)}</span>
                         </div>
                       ))
                     }
@@ -5359,7 +5380,7 @@ function AbaFinanceiro({ data, update }) {
   const calcCusto = (vendas) => vendas.reduce((s, v) =>
     s + (v.itens || []).reduce((si, i) => {
       const prod = (data.produtos || []).find(p => p.id === i.id);
-      return si + (prod ? prod.custo * i.qty : 0);
+      return si + custoItem(i, prod) * i.qty;
     }, 0), 0);
 
   const totalVendasPeriodo  = vendasPeriodo.reduce((s, v) => s + v.total, 0);
@@ -6154,7 +6175,7 @@ function AbaFiscal({ data }) {
   const receitaBruta    = vendas.reduce((s,v)=>s+v.total,0);
   const taxasPagas      = vendas.reduce((s,v)=>s+(v.taxaValor||0),0);
   const receitaLiquida  = vendas.reduce((s,v)=>s+(v.liquido||v.total),0);
-  const custoMercadorias = vendas.reduce((s,v)=>s+(v.itens||[]).reduce((si,i)=>{ const p=(data.produtos||[]).find(p=>p.id===i.id); return si+(p?p.custo*i.qty:0); },0),0);
+  const custoMercadorias = vendas.reduce((s,v)=>s+(v.itens||[]).reduce((si,i)=>{ const p=(data.produtos||[]).find(p=>p.id===i.id); return si + custoItem(i, p) * i.qty; },0),0);
   const totalDespesas   = despesas.reduce((s,d)=>s+d.valor,0);
   const totalPerdas     = perdas.reduce((s,p)=>s+p.qty*p.custo,0);
   const totalCompras    = compras.reduce((s,c)=>s+c.total,0);
@@ -6332,7 +6353,7 @@ function AbaContagem({ data, update }) {
       // 1. Atualiza estoques
       const novosProdutos = d.produtos.map(p => {
         const item = diferencas.find(x => x.id === p.id);
-        return item ? { ...p, estoque: item.contado } : p;
+        return item ? { ...p, estoque: r2e(item.contado) } : p;
       });
 
       // 2. Perdas
@@ -6371,7 +6392,7 @@ function AbaContagem({ data, update }) {
           novasVendas.push({
             id: nextVenda++,
             data: dataVenda,
-            itens: [{ id: x.id, nome: x.nome, qty, preco }],
+            itens: [{ id: x.id, nome: x.nome, qty, preco, custo: x.custo || 0, categoria: (x.categoria || "Sem categoria") }],
             subtotal: total,
             desconto: 0,
             total,
@@ -6473,7 +6494,7 @@ function AbaContagem({ data, update }) {
               }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 600, color: "#e8eaf0", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.nome}</div>
-                  <div style={{ fontSize: 11, color: "#6b7499" }}>Sistema: <strong style={{ color: "#a0a8c0" }}>{p.estoque}</strong></div>
+                  <div style={{ fontSize: 11, color: "#6b7499" }}>Sistema: <strong style={{ color: "#a0a8c0" }}>{r2e(p.estoque)}</strong></div>
                 </div>
                 <input
                   type="number"
@@ -6505,7 +6526,7 @@ function AbaContagem({ data, update }) {
           {diferencas.map(p => (
             <div key={p.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 4, color: "#a0a8c0" }}>
               <span style={{ flex: 1 }}>{p.nome}</span>
-              <span style={{ color: "#6b7499", marginRight: 8 }}>{p.estoque} → {p.contado}</span>
+              <span style={{ color: "#6b7499", marginRight: 8 }}>{r2e(p.estoque)} → {r2e(p.contado)}</span>
               <span style={{ fontWeight: 700, color: p.diff > 0 ? "#22c97a" : "#e05260", width: 36, textAlign: "right" }}>{p.diff > 0 ? `+${p.diff}` : p.diff}</span>
             </div>
           ))}
@@ -6536,7 +6557,7 @@ function AbaContagem({ data, update }) {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div>
                     <div style={{ fontSize: 12, fontWeight: 600, color: "#e8eaf0" }}>{x.nome}</div>
-                    <div style={{ fontSize: 11, color: "#6b7499" }}>{x.estoque} → {x.contado}</div>
+                    <div style={{ fontSize: 11, color: "#6b7499" }}>{r2e(x.estoque)} → {r2e(x.contado)}</div>
                   </div>
                   <span style={{ fontWeight: 700, color: "#22c97a" }}>+{x.diff}</span>
                 </div>
@@ -6551,7 +6572,7 @@ function AbaContagem({ data, update }) {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                     <div>
                       <div style={{ fontSize: 12, fontWeight: 600, color: "#e8eaf0" }}>{x.nome}</div>
-                      <div style={{ fontSize: 11, color: "#6b7499" }}>{x.estoque} → {x.contado} <span style={{ color: "#e05260", fontWeight: 700 }}>({x.diff})</span></div>
+                      <div style={{ fontSize: 11, color: "#6b7499" }}>{r2e(x.estoque)} → {r2e(x.contado)} <span style={{ color: "#e05260", fontWeight: 700 }}>({x.diff})</span></div>
                     </div>
                     {modo === "venda" && (
                       <div style={{ fontSize: 12, color: "#4f8ef7", fontWeight: 600 }}>{fmt(Math.abs(x.diff) * (x.preco || 0))}</div>

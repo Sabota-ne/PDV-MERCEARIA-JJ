@@ -13,6 +13,7 @@
   <div id="root"></div>
   <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
   <script>/**
  * PDV Pro — firebase.js
  * Firebase v9 compat via CDN
@@ -52,6 +53,9 @@ if (!CONFIGURADO) {
     salvarContaReceber: async function() {},
     salvarConfig     : async function() {},
     migrarDeBackup   : async function() {},
+    aguardarAuth     : async function() { return null; },
+    obterHashPin     : async function() { return null; },
+    definirHashPin   : async function() {},
   };
 } else {
   try {
@@ -61,6 +65,25 @@ if (!CONFIGURADO) {
   }
 
   var db = firebase.firestore();
+
+  // Fase 1 — Auth anônima invisível: o app entra sozinho no Firebase,
+  // sem pedir e-mail/senha ao usuário. As regras do Firestore só
+  // liberam leitura/escrita para quem está autenticado (mesmo anônimo),
+  // então a leitura pública sem login passa a ser negada.
+  var auth = firebase.auth();
+  var authPronto = new Promise(function(resolve, reject) {
+    var feito = false;
+    function ok(u) { if (!feito) { feito = true; resolve(u); } }
+    function falha(e) { if (!feito) { feito = true; reject(e); } }
+    try {
+      var unsub = auth.onAuthStateChanged(function(u) {
+        if (u) { try { unsub(); } catch (_) {} ok(u); }
+      }, falha);
+      if (!auth.currentUser) auth.signInAnonymously().catch(falha);
+      setTimeout(function() { falha(new Error("timeout na auth anonima")); }, 20000);
+    } catch (e) { falha(e); }
+  });
+  authPronto.catch(function(e) { console.error("[PDV] Auth anonima:", e); });
 
   var DOC_CONFIG       = db.collection("pdv").doc("config");
   var COL_VENDAS       = "pdv_vendas";
@@ -78,6 +101,7 @@ if (!CONFIGURADO) {
 
   async function carregar() {
     try {
+      await authPronto;
       var snaps = await Promise.all([
         DOC_CONFIG.get(),
         db.collection(COL_VENDAS).where("data", ">", (function(){ var d=new Date(); d.setDate(d.getDate()-90); return d.toISOString(); })()).orderBy("data").get(),
@@ -98,6 +122,7 @@ if (!CONFIGURADO) {
         fornecedores   : cfg.fornecedores || [],
         taxas          : cfg.taxas       || null,
         nextId         : cfg.nextId      || null,
+        adminPinHash   : cfg.adminPinHash || null,
         vendas         : snaps[1].docs.map(function(d) { return d.data(); }),
         compras        : snaps[2].docs.map(function(d) { return d.data(); }),
         fiado          : snaps[3].docs.map(function(d) { return d.data(); }),
@@ -121,14 +146,32 @@ if (!CONFIGURADO) {
     );
   }
 
+  // Preserva adminPinHash: o set usa merge e só inclui o hash quando
+  // ele está no estado em memória — nunca apaga o hash gravado no
+  // Console (ou pela tela de criar PIN) por um save sem o campo.
   function salvarConfig(data) {
-    return DOC_CONFIG.set(clean({
+    var payload = clean({
       produtos     : data.produtos     || [],
       clientes     : data.clientes     || [],
       fornecedores : data.fornecedores || [],
       taxas        : data.taxas        || {},
       nextId       : data.nextId       || {},
-    })).catch(function(e) { console.error("[PDV] salvarConfig:", e); });
+    });
+    if (data.adminPinHash) payload.adminPinHash = data.adminPinHash;
+    return DOC_CONFIG.set(payload, { merge: true }).catch(function(e) { console.error("[PDV] salvarConfig:", e); });
+  }
+
+  // Hash do PIN guardado no Firestore (pdv/config.adminPinHash).
+  // Nunca há PIN em texto claro no código: só o hash djb2 dele.
+  async function obterHashPin() {
+    await authPronto;
+    var snap = await DOC_CONFIG.get();
+    var d = snap.exists ? snap.data() : {};
+    return (d && d.adminPinHash) || null;
+  }
+  async function definirHashPin(hash) {
+    await authPronto;
+    return DOC_CONFIG.set({ adminPinHash: String(hash) }, { merge: true });
   }
 
   function adicionarVenda(v) {
@@ -161,7 +204,9 @@ if (!CONFIGURADO) {
     console.info("[PDV] Iniciando migração de backup...");
     try {
       var ops = [];
-      ops.push(DOC_CONFIG.set(clean({ produtos: data.produtos||[], clientes: data.clientes||[], fornecedores: data.fornecedores||[], taxas: data.taxas||{}, nextId: data.nextId||{} })));
+      var cfgBackup = clean({ produtos: data.produtos||[], clientes: data.clientes||[], fornecedores: data.fornecedores||[], taxas: data.taxas||{}, nextId: data.nextId||{} });
+      if (data.adminPinHash) cfgBackup.adminPinHash = data.adminPinHash;
+      ops.push(DOC_CONFIG.set(cfgBackup, { merge: true }));
       var cols = [
         [COL_VENDAS,         data.vendas         || []],
         [COL_COMPRAS,        data.compras        || []],
@@ -201,6 +246,9 @@ if (!CONFIGURADO) {
     salvarContaReceber : salvarContaReceber,
     salvarConfig       : salvarConfig,
     migrarDeBackup     : migrarDeBackup,
+    aguardarAuth       : function() { return authPronto; },
+    obterHashPin       : obterHashPin,
+    definirHashPin     : definirHashPin,
   };
 
   console.info("[PDV] Firebase pronto →", firebaseConfig.projectId);
@@ -265,8 +313,11 @@ const defaultData = {
   nextId: { produto: 6, cliente: 3, venda: 1, compra: 1, fiado: 1, fornecedor: 1, perda: 1, sangria: 1, despesa: 1, caixa: 1, contaPagar: 1, contaReceber: 1 },
 };
 
-// ── Backup do usuário — carregado se localStorage estiver vazio ──
-const USER_BACKUP = {"produtos":[{"id":1,"nome":"Coca-Cola 350ml Original ","preco":5,"estoque":12,"categoria":"Bebidas","custo":3.19,"barcode":"7894900010015","imagem":""},{"id":3,"nome":"Arroz Camil 5KG","preco":22,"estoque":2,"categoria":"Mercearia","custo":15,"barcode":"7896006711155","imagem":""},{"id":6,"nome":"Leite Condensado Moça","preco":9,"custo":5.36,"estoque":30,"categoria":"Laticínios","barcode":"7898215152002","imagem":""},{"id":7,"nome":"Mistura Lactea Condensada MOCOCA 395G","preco":6.5,"custo":3.19,"estoque":28,"categoria":"Laticínios","barcode":"7891030300207","imagem":""},{"id":8,"nome":"BOMBOM WAFER LACTA OURO BRANCO ","preco":2,"custo":0.89,"estoque":28,"categoria":"DOCES","barcode":"78939318","imagem":""},{"id":9,"nome":"BOMBOM WAFER SONHO DE VALSA","preco":2,"custo":0.89,"estoque":25,"categoria":"DOCES","barcode":"78939301","imagem":""},{"id":10,"nome":"Milho Verde Predilecta 200g","preco":4.5,"custo":2.99,"estoque":23,"categoria":"Mercearia","barcode":"7896292340503","imagem":""},{"id":11,"nome":"ERVILHA PREDILECTA","preco":4.5,"custo":2.99,"estoque":23,"categoria":"Mercearia ","barcode":"3799034640326","imagem":""},{"id":12,"nome":"Macarrão Instantâneo Lámen Galinha Caipira Nissin Miojo 85g","preco":3.5,"custo":2.08,"estoque":21,"categoria":"Mercearia","barcode":"7891079000229","imagem":""},{"id":13,"nome":"Extrato de Tomate Elefante Trad 300G","preco":8.75,"custo":5.81,"estoque":21,"categoria":"Mercearia ","barcode":"7896036000717","imagem":""},{"id":14,"nome":"Creme de Leite Piracanjuba 200g","preco":3.95,"custo":2.59,"estoque":14,"categoria":"Laticínios","barcode":"7898215151784","imagem":""},{"id":15,"nome":"Velho Carreiro Cachaça 500ML","preco":4,"custo":2.29,"estoque":13,"categoria":"Bebidas","barcode":"7898312690001","imagem":""},{"id":16,"nome":"Catchup Val 400G Trad","preco":9.2,"custo":5.17,"estoque":12,"categoria":"Mercearia ","barcode":"7898045700466","imagem":""},{"id":17,"nome":"Mistura de Leite Mococa 200g creme","preco":2.85,"custo":1.79,"estoque":12,"categoria":"Laticínios","barcode":"7891030300306","imagem":""},{"id":18,"nome":"Farinha de Trigo Dona Benta 1KG","preco":7,"custo":4.866,"estoque":10,"categoria":"Mercearia ","barcode":"7896005202074","imagem":""},{"id":19,"nome":"Macarrão Renata Espaguete ","preco":5,"custo":3.5,"estoque":9,"categoria":"Mercearia ","barcode":"7896022200282","imagem":""},{"id":20,"nome":"Sal Refinado Marinho Lebre 1kg","preco":4,"custo":2.19,"estoque":9,"categoria":"Mercearia","barcode":"7896110100043","imagem":""},{"id":21,"nome":"Macarrão Instantâneo Apti Galinha 70g","preco":2.5,"custo":0.89,"estoque":8,"categoria":"Mercearia","barcode":"7896327514558","imagem":""},{"id":22,"nome":"Pipoca kisabor Natural ","preco":4,"custo":2.65,"estoque":7,"categoria":"Mercearia ","barcode":"","imagem":""},{"id":23,"nome":"Cominho Em Pó Da Terrinha","preco":5,"custo":3.5,"estoque":7,"categoria":"Mercearia ","barcode":"7896046580919","imagem":""},{"id":24,"nome":"Macarrão Instantâneo Lámen Carne Nissin Miojo Pacote 85g","preco":3.5,"custo":2.32,"estoque":6,"categoria":"Mercearia","barcode":"7891079000205","imagem":""},{"id":25,"nome":"Arroz São João 1KG","preco":6.5,"custo":5.5,"estoque":6,"categoria":"Mercearia ","barcode":"4896016003366","imagem":""},{"id":26,"nome":"Toddy em Pó 370g","preco":13.5,"custo":8.86,"estoque":5,"categoria":"Mercearia ","barcode":"7892840819507","imagem":""},{"id":27,"nome":"Nescau 350","preco":13.5,"custo":8.64,"estoque":5,"categoria":"Mercearia ","barcode":"15576432","imagem":""},{"id":28,"nome":"Café Caboclo 250G","preco":17.5,"custo":12,"estoque":4,"categoria":"Mercearia ","barcode":"5564089011203","imagem":""},{"id":29,"nome":"Sal Grosso Cisne 1KG","preco":6,"custo":4.09,"estoque":5,"categoria":"Mercearia ","barcode":"907035786018","imagem":""},{"id":30,"nome":"Açúcar da Barra Ref 1KG","preco":5,"custo":3,"estoque":3,"categoria":"Mercearia ","barcode":"040405643921","imagem":""},{"id":31,"nome":"Óleo de Soja Soya 800ML","preco":9.65,"custo":7,"estoque":5,"categoria":"Mercearia ","barcode":"7891107101621","imagem":""},{"id":32,"nome":"Salgadinho Bacon Fritop 200G ","preco":8.99,"custo":5.75,"estoque":5,"categoria":"Salgadinhos","barcode":"7820126322380","imagem":""},{"id":33,"nome":"Macarrão Galo Espaguete","preco":5,"custo":3.5,"estoque":5,"categoria":"Mercearia ","barcode":"7896022204082","imagem":""},{"id":34,"nome":"Macarrão de semôla Todeschini ","preco":4,"custo":2.39,"estoque":5,"categoria":"Mercearia ","barcode":"7896022206031","imagem":""},{"id":35,"nome":"Salgadinho Requeijão Fritop 200G","preco":8.99,"custo":5.75,"estoque":5,"categoria":"Salgadinhos","barcode":"7898026322373","imagem":""},{"id":36,"nome":"Cheetos Parmesão 143G","preco":16.99,"custo":9.99,"estoque":3,"categoria":"Salgadinhos","barcode":"7892840822736","imagem":""},{"id":37,"nome":"Sazon Massas ","preco":7.5,"custo":5.6,"estoque":4,"categoria":"Temperos","barcode":"","imagem":""},{"id":38,"nome":"Maionese Helmmans 500G","preco":12.75,"custo":8.6,"estoque":4,"categoria":"Mercearia ","barcode":"7894000050034","imagem":""},{"id":39,"nome":"Molho de Pimenta  Gota Marata 150ML","preco":4.4,"custo":2.75,"estoque":2,"categoria":"Mercearia ","barcode":"7898286190316","imagem":""},{"id":40,"nome":"Pringles Original 109G","preco":15.99,"custo":8.5,"estoque":4,"categoria":"Salgadinhos ","barcode":"9599460006277","imagem":""},{"id":41,"nome":"Sazon Carnes","preco":7.5,"custo":5.6,"estoque":4,"categoria":"Temperos","barcode":"7891132019281","imagem":""},{"id":42,"nome":"Macarrão Instantâneo Galinha Nissin","preco":3.5,"custo":2.33,"estoque":3,"categoria":"Mercearia ","barcode":"7891079000212","imagem":""},{"id":43,"nome":"Café Moraes 500G","preco":32.5,"custo":21.99,"estoque":2,"categoria":"Mercearia ","barcode":"7896235100027","imagem":""},{"id":44,"nome":"Pitu Lata 350ML","preco":8,"custo":4.65,"estoque":5,"categoria":"Bebidas","barcode":"7896607100044","imagem":""},{"id":45,"nome":"Feijão Preto Camil 1KG ","preco":7.6,"custo":6.09,"estoque":3,"categoria":"Mercearia ","barcode":"7896006751113","imagem":""},{"id":46,"nome":"Feijão Carioca Tipo1 Camil","preco":9.5,"custo":7.89,"estoque":3,"categoria":"Mercearia ","barcode":"7896006744115","imagem":""},{"id":47,"nome":"Milho Verde Quero em conserva","preco":4.5,"custo":2.99,"estoque":3,"categoria":"Mercearia ","barcode":"7896102500608","imagem":""},{"id":48,"nome":"Maionese Helmmans 250G","preco":9.25,"custo":7.39,"estoque":2,"categoria":"Mercearia ","barcode":"7894000050027","imagem":""},{"id":49,"nome":"Colorifico Temp Kisabor Coloral","preco":3.5,"custo":2.29,"estoque":1,"categoria":"Temperos","barcode":"7898416523366","imagem":""},{"id":50,"nome":"Pringles Cebola e Salsa 109G","preco":16.99,"custo":8.5,"estoque":1,"categoria":"Salgadinhos","barcode":"556400006239","imagem":""},{"id":51,"nome":"Batata Ruffles 134G","preco":16.99,"custo":9.99,"estoque":1,"categoria":"Salgadinhos ","barcode":"","imagem":""},{"id":52,"nome":"Cheetos Requeijão 160G","preco":16.99,"custo":9.99,"estoque":1,"categoria":"Salgadinhos ","barcode":"7892840822323","imagem":""},{"id":53,"nome":"Vinagre Álcool Vitalia ","preco":3.25,"custo":2.2,"estoque":2,"categoria":"Mercearia ","barcode":"7896048284792","imagem":""},{"id":54,"nome":"Feijão Carioca Biguá 1KG","preco":7.5,"custo":6.5,"estoque":1,"categoria":"Mercearia ","barcode":"7898008920191","imagem":""},{"id":55,"nome":"Leite Moça Lata 395G","preco":11.4,"custo":8.48,"estoque":1,"categoria":"Mercearia ","barcode":"7891000100103","imagem":""},{"id":56,"nome":"Macarrão Espaguete Todeschini ","preco":4.5,"custo":2.39,"estoque":8,"categoria":"Mercearia ","barcode":"7896022205775","imagem":""},{"id":57,"nome":"Mostarda Cepera 200G","preco":8,"custo":4.49,"estoque":5,"categoria":"Mercearia ","barcode":"7896025802308","imagem":""},{"id":58,"nome":"Azeitona Vale Fértil 160G","preco":5,"custo":2.5,"estoque":5,"categoria":"Mercearia ","barcode":"7896272000496","imagem":""},{"id":59,"nome":"Cigarro EGT","preco":7,"custo":4,"estoque":30,"categoria":"Fumo","barcode":"78400924","imagem":""},{"id":60,"nome":"Molho de Tomate Tradicional Predilecta Sachê 300g","preco":2.6,"custo":1.29,"estoque":5,"categoria":"Mercearia","barcode":"7896292333000","imagem":""},{"id":61,"nome":"Nissin Cup Noodles Costela com Molho de Churrasco 68g","preco":7.9,"custo":5.5,"estoque":4,"categoria":"Mercearia","barcode":"7891079013083","imagem":""},{"id":62,"nome":"Molho Sabor Catchup D Lanche 200g","preco":3.3,"custo":2.3,"estoque":2,"categoria":"Mercearia","barcode":"7898946867077","imagem":""},{"id":63,"nome":"Caldo Tablete Galinha Maggi  57g 6 Unidades","preco":4,"custo":2.8,"estoque":15,"categoria":"Mercearia","barcode":"7891000250174","imagem":""},{"id":64,"nome":"Tempero Arisco Alho e Sal 300g","preco":10.7,"custo":7.49,"estoque":6,"categoria":"Mercearia","barcode":"7891700012102","imagem":""},{"id":65,"nome":"Sardinha Coqueiro com Óleo 125g","preco":8.6,"custo":4.91,"estoque":3,"categoria":"Mercearia","barcode":"7896009301049","imagem":""},{"id":66,"nome":"Sardinha Palmeira em Óleo 125g","preco":7.5,"custo":4.5,"estoque":7,"categoria":"Mercearia","barcode":"7896117100350","imagem":""},{"id":67,"nome":"Canela Em Casca Da Sabor ","preco":2.99,"custo":1.79,"estoque":8,"categoria":"Especiarias ","barcode":"7896746901212","imagem":""},{"id":68,"nome":"Sardinha Sulpesca em Lata 125G","preco":7.5,"custo":4.5,"estoque":3,"categoria":"Mercearia ","barcode":"7896117101043","imagem":""},{"id":69,"nome":"Mostarda e Mel Kisabor 240ML","preco":9,"custo":6.3,"estoque":5,"categoria":"Mercearia ","barcode":"7898416524486","imagem":""},{"id":70,"nome":"Gelatina Dr.Oetker Fini Beijos","preco":3,"custo":1.6,"estoque":3,"categoria":"Mercearia ","barcode":"7891048084526","imagem":""},{"id":71,"nome":"Gelatina Cereja Dr.Oetker","preco":3,"custo":1.6,"estoque":3,"categoria":"Mercearia ","barcode":"7891048050620","imagem":""},{"id":72,"nome":"Mini Bolo Brigadeiro Animal","preco":2,"custo":1.19,"estoque":15,"categoria":"Doces","barcode":"7896064202381","imagem":""},{"id":73,"nome":"Mini Bolo Marshmallow y Morango Animal","preco":2,"custo":1.19,"estoque":15,"categoria":"Doces","barcode":"7896064205542","imagem":""},{"id":74,"nome":"Molho de Tomate Trad Fugini 300G","preco":2.6,"custo":1.29,"estoque":36,"categoria":"Mercearia ","barcode":"7897517206086","imagem":""},{"id":75,"nome":"Colorífico 97G Marata","preco":2.6,"custo":1.29,"estoque":10,"categoria":"Mercearia ","barcode":"7898617582285","imagem":""},{"id":76,"nome":"Bebida Láctea Shefa Chocolate 200ml","preco":3,"custo":1.05,"estoque":25,"categoria":"Bebidas","barcode":"7896185310910","imagem":"","codigo":""},{"id":77,"nome":"Salgadinho de Milho Doritos Queijo Nacho 120g","preco":15.99,"custo":9.99,"estoque":2,"categoria":"Snacks","barcode":"7892840822446","imagem":""},{"id":78,"nome":"Gelatina Dr. Oetker Morango 20g","preco":3,"custo":1.59,"estoque":3,"categoria":"Mercearia","barcode":"7891048050668","imagem":"","codigo":""},{"id":79,"nome":"Apti Mistura para Bolo Festa 400g","preco":6.5,"custo":3.49,"estoque":3,"categoria":"Mercearia","barcode":"7896327501398","imagem":"","codigo":""},{"id":80,"nome":"Mistura para Bolo Apti Sabor Limão 400g","preco":6.5,"custo":3.49,"estoque":3,"categoria":"Mercearia","barcode":"7896327510772","imagem":"","codigo":""},{"id":81,"nome":"Leite Ninho 380G Integral Instantâneo ","preco":25.5,"custo":17.85,"estoque":3,"categoria":"Mercearia ","barcode":"2458000393284","imagem":"","codigo":""},{"id":82,"nome":"Leite Ninho Integral","preco":25.5,"custo":17.85,"estoque":1,"categoria":"Mercearia ","barcode":"7891000325858","imagem":"","codigo":""},{"id":83,"nome":"Leite em pó 200G Piracanjuba Integal ","preco":9.5,"custo":6.28,"estoque":3,"categoria":"Mercearia ","barcode":"6636100376192","imagem":"","codigo":""},{"id":84,"nome":"Leite em Pó Piracanjuba 400G Integral ","preco":17,"custo":11.23,"estoque":2,"categoria":"Mercearia ","barcode":"7898215152347","imagem":"","codigo":""},{"id":85,"nome":"Leite Em Pó Merilú 400G","preco":10,"custo":5.6,"estoque":2,"categoria":"Mercearia ","barcode":"7898239260745","imagem":"","codigo":""},{"id":86,"nome":"Meu Papá Ceral Arroz Infantil 180G","preco":8,"custo":5.49,"estoque":3,"categoria":"Mercearia ","barcode":"7898080642820","imagem":"","codigo":""},{"id":87,"nome":"Meu Papa Ceral Milho Infantil 180G","preco":8,"custo":5.49,"estoque":2,"categoria":"Mercearia ","barcode":"1280744642813","imagem":"","codigo":""},{"id":88,"nome":"Fort'Lon Cereal Arroz 180G","preco":7.5,"custo":5,"estoque":6,"categoria":"Mercearia ","barcode":"7898617581257","imagem":"","codigo":""},{"id":89,"nome":"Amido de Milho Maizena 200G","preco":6.5,"custo":4.29,"estoque":3,"categoria":"Mercearia ","barcode":"7891150055070","imagem":"","codigo":""},{"id":90,"nome":"Aveia em Flocos Fazenda Sedrez 165G","preco":6,"custo":3.96,"estoque":1,"categoria":"Mercearia ","barcode":"7898966974700","imagem":"","codigo":""},{"id":91,"nome":"Aveia Em Flocos Kisabor 170G","preco":6,"custo":3.96,"estoque":2,"categoria":"Mercearia ","barcode":"4898947864801","imagem":"","codigo":""},{"id":92,"nome":"Aveia Em Flocos Italac 165G","preco":6,"custo":3.96,"estoque":0,"categoria":"Mercearia ","barcode":"7898080642936","imagem":"","codigo":""},{"id":93,"nome":"Mistura para Bolo Apti Abacaxi 400G","preco":6.5,"custo":3.49,"estoque":3,"categoria":"Mercearia ","barcode":"7896327501251","imagem":"","codigo":""},{"id":94,"nome":"Mistura para Bolo Laranja Italac 400G","preco":7,"custo":4.6,"estoque":2,"categoria":"Mercearia ","barcode":"7898080641618","imagem":"","codigo":""},{"id":95,"nome":"Coco Ralado Menina 100G","preco":4,"custo":2.6,"estoque":24,"categoria":"Mercearia ","barcode":"7896028030654","imagem":"","codigo":""},{"id":96,"nome":"Coco Ralado Menina 50G","preco":2.5,"custo":1.65,"estoque":11,"categoria":"Mercearia ","barcode":"7896028030661","imagem":"","codigo":""},{"id":97,"nome":"Goiabada 500G Xavante","preco":12.5,"custo":8.25,"estoque":3,"categoria":"Mercearia ","barcode":"7896235800293","imagem":"","codigo":""},{"id":98,"nome":"Goiabada 250G Xavant ","preco":6.5,"custo":4.29,"estoque":6,"categoria":"Mercearia ","barcode":"7896235800286","imagem":"","codigo":""},{"id":99,"nome":"Leite de Coco Mais Coco 200ML","preco":8,"custo":5.28,"estoque":1,"categoria":"Mercearia ","barcode":"7896004400297","imagem":"","codigo":""},{"id":100,"nome":"Farinha de Mandioca Fina Pachá","preco":10,"custo":5.4,"estoque":1,"categoria":"Mercearia ","barcode":"7896602900076","imagem":"","codigo":""},{"id":101,"nome":"Farofa Tradicional Yoki 400G","preco":8.5,"custo":4.8,"estoque":21,"categoria":"Mercearia ","barcode":"7891095911486","imagem":"","codigo":""},{"id":102,"nome":"Biscoito Cream Cracker Trad Vitarella 350G","preco":7.8,"custo":5.15,"estoque":2,"categoria":"Mercearia ","barcode":"7896213006235","imagem":"","codigo":""},{"id":103,"nome":"Biscoito Cream Cracker Especial Marilan 350G","preco":8.9,"custo":5.88,"estoque":2,"categoria":"Mercearia ","barcode":"7896003738629","imagem":"","codigo":""},{"id":104,"nome":"Biscoito Cream Cracker 350G","preco":8.9,"custo":5.88,"estoque":2,"categoria":"Mercearia ","barcode":"7896003738605","imagem":"","codigo":""},{"id":105,"nome":"Biscoito sabor Leite Marilan 300G","preco":7.9,"custo":5.22,"estoque":1,"categoria":"Mercearia ","barcode":"7896003740240","imagem":"","codigo":""},{"id":106,"nome":"Biscoito Sabor Maizena Marilan 300G","preco":7.9,"custo":5.22,"estoque":1,"categoria":"Mercearia ","barcode":"7896003740226","imagem":"","codigo":""},{"id":107,"nome":"Biscoito Sabor Coco Marilan 300G","preco":7.9,"custo":5.22,"estoque":1,"categoria":"Mercearia ","barcode":"7896003740233","imagem":"","codigo":""},{"id":108,"nome":"Torrada Trad Viscont  120G","preco":5,"custo":3.5,"estoque":3,"categoria":"Mercearia ","barcode":"7891962052564","imagem":"","codigo":""},{"id":109,"nome":"Biscoito Maizena 140G","preco":3.8,"custo":2.52,"estoque":2,"categoria":"Mercearia ","barcode":"7896003740325","imagem":"","codigo":""},{"id":110,"nome":"Biscoito Tucs Pizza 100G","preco":2.5,"custo":1.25,"estoque":1,"categoria":"Mercearia ","barcode":"7896061301865","imagem":"","codigo":""},{"id":111,"nome":"Biscoito Passatempo Morango 130G","preco":4,"custo":2,"estoque":9,"categoria":"Mercearia ","barcode":"7891000241295","imagem":"","codigo":""},{"id":112,"nome":"Biscoito Passatempo Chocolate 130G","preco":4,"custo":2,"estoque":5,"categoria":"Mercearia ","barcode":"7891000241356","imagem":"","codigo":""},{"id":113,"nome":"Biscoito Morango Glub Mania 100G","preco":2.5,"custo":1,"estoque":8,"categoria":"Mercearia ","barcode":"7897426030659","imagem":"","codigo":""},{"id":114,"nome":"Biscoito Glub Mania 100G ","preco":2.5,"custo":1,"estoque":5,"categoria":"Mercearia ","barcode":"7897426030642","imagem":"","codigo":""},{"id":115,"nome":"Biscoito Fazendinha Morango 108G","preco":2.5,"custo":1,"estoque":2,"categoria":"Mercearia ","barcode":"7896061302237","imagem":"","codigo":""},{"id":116,"nome":"Biscoito Leite Fazendinha 102G","preco":2.5,"custo":1,"estoque":2,"categoria":"Mercearia ","barcode":"7896061302138","imagem":"","codigo":""},{"id":117,"nome":"Biscoito Adria Chocolate ao Leite 130G","preco":4,"custo":2.9,"estoque":2,"categoria":"Mercearia ","barcode":"7896085086496","imagem":"","codigo":""},{"id":118,"nome":"Biscoito Cookie Chocolate Bauducco 96G","preco":5.9,"custo":3.6,"estoque":1,"categoria":"Mercearia ","barcode":"6898962054124","imagem":"","codigo":""},{"id":119,"nome":"Biscoito Chocolate com Recheio de Morango Toddy Pacote 100g","preco":3.5,"custo":2,"estoque":6,"categoria":"Biscoitos","barcode":"7896071024433","imagem":"","codigo":""},{"id":120,"nome":"Biscoito Recheado Toddy Chocolate 100g","preco":3.5,"custo":2,"estoque":7,"categoria":"Biscoitos","barcode":"7896071024839","imagem":"","codigo":""},{"id":121,"nome":"Rosquinhas Marilan Coco 300g","preco":5.9,"custo":3.9,"estoque":1,"categoria":"Biscoitos","barcode":"7896003738483","imagem":"","codigo":""},{"id":122,"nome":"Marilan Rosquinha de Leite 300g","preco":5.9,"custo":3.9,"estoque":1,"categoria":"Biscoitos","barcode":"7896003738421","imagem":"","codigo":""},{"id":123,"nome":"Leite Líquido Bonolat 1L","preco":5.5,"custo":3,"estoque":6,"categoria":"Mercearia ","barcode":"7898994095156","imagem":"","codigo":""},{"id":124,"nome":"Leite Líquido Cooper Rita 1L","preco":5.5,"custo":3,"estoque":1,"categoria":"Mercearia ","barcode":"7898005653504","imagem":"","codigo":""},{"id":125,"nome":"Cha Leão Capim Cidreira 10G","preco":6,"custo":3.96,"estoque":3,"categoria":"Mercearia ","barcode":"7891098000156","imagem":"","codigo":""},{"id":126,"nome":"Chá Leão Erva Doce","preco":6,"custo":3.96,"estoque":2,"categoria":"Mercearia ","barcode":"7891098001504","imagem":"","codigo":""},{"id":127,"nome":"Caixa Bombom Garoto 250G","preco":18.99,"custo":13.99,"estoque":4,"categoria":"Doces","barcode":"7891008116632","imagem":"","codigo":""},{"id":128,"nome":"Caixa Bombom Nestlé ","preco":19.99,"custo":14.99,"estoque":4,"categoria":"Doces","barcode":"7891000325131","imagem":"","codigo":""},{"id":129,"nome":"Caixa Bombom Lacta 250G","preco":19.99,"custo":14.99,"estoque":4,"categoria":"Doces","barcode":"7622210596413","imagem":"","codigo":""},{"id":130,"nome":"Bis Lacta Original 126G","preco":9,"custo":5.3,"estoque":3,"categoria":"Biscoitos","barcode":"7622210575975","imagem":"","codigo":""},{"id":131,"nome":"Ovo Branco","preco":1,"custo":0.666,"estoque":25,"categoria":"Mercearia ","barcode":"","imagem":"","codigo":"01"},{"id":132,"nome":"Isqueiro Chama","preco":3,"custo":0.94,"estoque":9,"categoria":"Mercearia ","barcode":"","imagem":"","codigo":"02"},{"id":133,"nome":"Fósforo Pinheiro Fiat Lux","preco":1,"custo":0.27,"estoque":199,"categoria":"Mercearia ","barcode":"7896007912124","imagem":"","codigo":""},{"id":134,"nome":"Vela Paraná ","preco":1,"custo":0.49,"estoque":15,"categoria":"Mercearia ","barcode":"7896080901091","imagem":"","codigo":"1091"},{"id":135,"nome":"Papel Higiênico Neve  4 Rolos","preco":10.85,"custo":6.1,"estoque":1,"categoria":"Higiene","barcode":"7891172421174","imagem":"","codigo":""},{"id":136,"nome":"Papel Higiênico Sublime 4 Rolos","preco":7.2,"custo":4.1,"estoque":1,"categoria":"Higiene ","barcode":"7896061915109","imagem":"","codigo":""},{"id":137,"nome":"Papel Higiênico Paloma 4 Rolos","preco":4.99,"custo":2.49,"estoque":4,"categoria":"Higiene","barcode":"7896026838245","imagem":"","codigo":""},{"id":138,"nome":"Papel Higiênico Personal Vip 4 Rolos","preco":9.8,"custo":5.5,"estoque":3,"categoria":"Higiene","barcode":"7896110000176","imagem":"","codigo":""},{"id":139,"nome":"Biscoito Trakinas Chocolate 126G","preco":4.25,"custo":2.25,"estoque":8,"categoria":"Biscoitos","barcode":"7622210592750","imagem":"","codigo":""},{"id":140,"nome":"Biscoito Morango Patrulha Canina Marilan 80G","preco":3,"custo":1.8,"estoque":3,"categoria":"Biscoitos","barcode":"7896003739329","imagem":"","codigo":""},{"id":141,"nome":"Biscoito Chocolate Patrulha Canina 80G","preco":3,"custo":1.8,"estoque":4,"categoria":"Biscoitos","barcode":"7896003739312","imagem":"","codigo":""},{"id":142,"nome":"Biscoito Marilan Chocolate 70G","preco":3,"custo":1.8,"estoque":3,"categoria":"Biscoitos","barcode":"","imagem":"","codigo":"9299"},{"id":143,"nome":"Biscoito Wafer Chocolate Marilan 70G","preco":3,"custo":1.8,"estoque":7,"categoria":"Biscoitos","barcode":"7896003740585","imagem":"","codigo":""},{"id":144,"nome":"Biscoito Wafer Marilan Brigadeiro 70G","preco":3,"custo":1.8,"estoque":3,"categoria":"Biscoitos","barcode":"7896003740578","imagem":"","codigo":"0578"},{"id":145,"nome":"Biscoito Wafer Morango Marilan 70G","preco":3,"custo":1.8,"estoque":8,"categoria":"0608","barcode":"7896003740608","imagem":"","codigo":""},{"id":146,"nome":"Papel Higiênico Sublime 8 Rolos","preco":13,"custo":7.29,"estoque":2,"categoria":"Higiene ","barcode":"7896061915208","imagem":"","codigo":""},{"id":147,"nome":"Absorvente Sym C/Abas ","preco":4.99,"custo":2.82,"estoque":6,"categoria":"Higiene ","barcode":"7896110002248","imagem":"","codigo":""},{"id":148,"nome":"Guardanapo Coquetel ","preco":3.65,"custo":2,"estoque":6,"categoria":"Higiene ","barcode":"7896301800028","imagem":"","codigo":""},{"id":149,"nome":"Acetona Farmax 80ML","preco":4.25,"custo":2.4,"estoque":8,"categoria":"Higiene ","barcode":"7896902200494","imagem":"","codigo":""},{"id":150,"nome":"Sanito 50L C/10 Saco Para Lixo Pretão","preco":6.9,"custo":3.9,"estoque":3,"categoria":"Higiene ","barcode":"7896450910500","imagem":"","codigo":""},{"id":151,"nome":"Sanito 100L C/15 Utilix Saco Para Lixo","preco":13.59,"custo":7.99,"estoque":2,"categoria":"Higiene ","barcode":"7896082824336","imagem":"","codigo":""},{"id":152,"nome":"Algodão Cotondela 50G Bolas de Algodão","preco":6.5,"custo":3.65,"estoque":5,"categoria":"Higiene","barcode":"7898916237244","imagem":"","codigo":""},{"id":153,"nome":"Shampoo + Condicionador Liso Perfeito Seda","preco":23.99,"custo":14.99,"estoque":1,"categoria":"Beleza","barcode":"","imagem":"","codigo":""},{"id":154,"nome":"Shampoo + Condionador Cachos Definidos Seda","preco":23.99,"custo":14.99,"estoque":1,"categoria":"Beleza","barcode":"7891150097353","imagem":"","codigo":""},{"id":155,"nome":"Creme de Cabelo Babosa Skala Expert 1KG","preco":14.99,"custo":9.99,"estoque":2,"categoria":"Beleza","barcode":"7897042005062","imagem":"","codigo":"5062"},{"id":156,"nome":"Creme de Cabelo Uva Skala 1KG","preco":14.99,"custo":9.99,"estoque":1,"categoria":"Beleza ","barcode":"7897042019311","imagem":"","codigo":"9311"},{"id":157,"nome":"Creme de Cabelo Abacate Skala 1KG","preco":14.99,"custo":9.99,"estoque":1,"categoria":"Beleza","barcode":"7897042005048","imagem":"","codigo":""},{"id":158,"nome":"Creme de Cabelo Coco 1K Skala","preco":14.99,"custo":9.99,"estoque":1,"categoria":"Beleza","barcode":"7897042010974","imagem":"","codigo":""},{"id":159,"nome":"Creme de Pele Amêndoas Doces Skala 400ML","preco":11.99,"custo":7.99,"estoque":1,"categoria":"Beleza ","barcode":"7897042015856","imagem":"","codigo":"5856"},{"id":160,"nome":"Creme de Pele Rosas e Amêndoas Skala 400ML","preco":11.99,"custo":7.99,"estoque":1,"categoria":"Beleza","barcode":"7897042015825","imagem":"","codigo":""},{"id":161,"nome":"Creme de Pele Aveia Skala 400ML","preco":11.99,"custo":7.99,"estoque":2,"categoria":"Beleza","barcode":"7897042015818","imagem":"","codigo":""},{"id":162,"nome":"Creme de Pele Frescor Natural Skala 400ML","preco":11.99,"custo":7.99,"estoque":1,"categoria":"Beleza","barcode":"7897042015863","imagem":"","codigo":"5863"},{"id":163,"nome":"Creme de Pele Lavanda Skala 400ML","preco":11.99,"custo":7.99,"estoque":1,"categoria":"Beleza","barcode":"7897042015894","imagem":"","codigo":"5894"},{"id":164,"nome":"Shampoo Hidratação Intensiva Monange 325ML","preco":11.99,"custo":7.99,"estoque":2,"categoria":"Beleza","barcode":"7896235353324","imagem":"","codigo":""},{"id":165,"nome":"Condicionador Reparação Pós Química Monange 325ML","preco":11.99,"custo":7.99,"estoque":2,"categoria":"Beleza","barcode":"7896235353423","imagem":"","codigo":"3423"},{"id":166,"nome":"Esponja de Aço Bom Bril ","preco":3.5,"custo":2,"estoque":23,"categoria":"Limpeza","barcode":"7891022868036","imagem":"","codigo":"8036"},{"id":167,"nome":"Creme Dental Sorriso 70G Tripla Limpeza","preco":4.5,"custo":2.7,"estoque":8,"categoria":"Higiene ","barcode":"7891528029498","imagem":"","codigo":""},{"id":168,"nome":"Creme Dental Closeup 70G Dentes Fortes","preco":5.5,"custo":3.3,"estoque":6,"categoria":"Higiene ","barcode":"7891150049888","imagem":"","codigo":"9888"},{"id":169,"nome":"Creme Dental Colgate Máxima Proteção 90G","preco":7.9,"custo":4.5,"estoque":3,"categoria":"Higiene ","barcode":"7891024134702","imagem":"","codigo":"4702"},{"id":170,"nome":"Creme Dental Colgate 90G Tripla Ação ","preco":7.9,"custo":4.5,"estoque":3,"categoria":"Higiene ","barcode":"7891024132128","imagem":"","codigo":"2128"},{"id":171,"nome":"Creme Dental Oral B Anticaries 70G","preco":6.8,"custo":4,"estoque":11,"categoria":"Higiene","barcode":"7506339363883","imagem":"","codigo":"3883"},{"id":172,"nome":"Inseticida Aerossol Baygon 217G","preco":15.99,"custo":10.5,"estoque":3,"categoria":"Limpeza","barcode":"7894650003787","imagem":"","codigo":"3787"},{"id":173,"nome":"Ares Gold Lava Roupas 900ML","preco":7.9,"custo":4.75,"estoque":2,"categoria":"Limpeza ","barcode":"7898973291005","imagem":"","codigo":"1005"},{"id":174,"nome":"Lava Roupas em pó Omo 400G","preco":12,"custo":7.95,"estoque":2,"categoria":"Limpeza","barcode":"7891150065284","imagem":"","codigo":""},{"id":175,"nome":"Lava Roupas em Pó Omo 800G","preco":17.9,"custo":11.65,"estoque":1,"categoria":"Limpeza ","barcode":"7891150064317","imagem":"","codigo":"4317"},{"id":176,"nome":"Sabonete Lírio Azul Lux 85G","preco":3.3,"custo":2.2,"estoque":7,"categoria":"Higiene","barcode":"7891150059917","imagem":"","codigo":"9917"},{"id":177,"nome":"Sabonete Flor de Verbena Lux 85G","preco":3.3,"custo":2.2,"estoque":7,"categoria":"Higiene","barcode":"7891150059856","imagem":"","codigo":"9856"},{"id":178,"nome":"Sabonete Camomila Livy 85G","preco":2.2,"custo":1.45,"estoque":7,"categoria":"Higiene","barcode":"7896023408199","imagem":"","codigo":"8199"},{"id":179,"nome":"Sabonete Laranjeira e Damasco Ypê 85G","preco":2.75,"custo":1.8,"estoque":2,"categoria":"Higiene","barcode":"7896098902240","imagem":"","codigo":"2240"},{"id":180,"nome":"Sabonete Água de coco e Alecrim Ypê 85G","preco":2.75,"custo":1.8,"estoque":3,"categoria":"Higiene ","barcode":"7896098902257","imagem":"","codigo":"2257"},{"id":181,"nome":"Saboneteira Nitron","preco":6.4,"custo":3.6,"estoque":5,"categoria":"Higiene","barcode":"7896779619320","imagem":"","codigo":"9320"},{"id":182,"nome":"Desodorante Aerossol Bozzano 150ML","preco":12.7,"custo":8.4,"estoque":3,"categoria":"Higiene","barcode":"7891350032970","imagem":"","codigo":"2970"},{"id":183,"nome":"Desodorante Rosas e Amêndoas Skala 60ML","preco":11,"custo":6.99,"estoque":2,"categoria":"Higiene","barcode":"7897042007301","imagem":"","codigo":"7301"},{"id":184,"nome":"Desodorante Cristal Skala 60ML","preco":11,"custo":6.99,"estoque":3,"categoria":"Higiene ","barcode":"7897042008780","imagem":"","codigo":"8780"},{"id":185,"nome":"Escova de Dente Pro Oral B ","preco":4.5,"custo":2.6,"estoque":5,"categoria":"Higiene","barcode":"7500435134415","imagem":"","codigo":""},{"id":186,"nome":"Escova de Dente Condor","preco":4.5,"custo":2.6,"estoque":1,"categoria":"Higiene ","barcode":"7891055337349","imagem":"","codigo":""},{"id":187,"nome":"Escova de Dente Limpus Kids","preco":3.5,"custo":1.6,"estoque":6,"categoria":"Higiene ","barcode":"","imagem":"","codigo":"05"},{"id":188,"nome":"Gel Bozzano 300G","preco":16.99,"custo":9.5,"estoque":6,"categoria":"Beleza","barcode":"7891350034868","imagem":"","codigo":"4868"},{"id":189,"nome":"Escova Multiuso Condor","preco":4.99,"custo":2.99,"estoque":6,"categoria":"Limpeza","barcode":"7891055111604","imagem":"","codigo":"1604"},{"id":190,"nome":"Esponja Lava Louça Tinindo ","preco":2.6,"custo":1.71,"estoque":7,"categoria":"Limpeza","barcode":"7891040128082","imagem":"","codigo":"8082"},{"id":191,"nome":"Esponja Tinindo C/4","preco":6.49,"custo":3.64,"estoque":7,"categoria":"Limpeza","barcode":"7891040198726","imagem":"","codigo":"8726"},{"id":192,"nome":"Palito de Dente Gina C/100 ","preco":1.65,"custo":1,"estoque":21,"categoria":"Higiene ","barcode":"7896051020127","imagem":"","codigo":"0127"},{"id":193,"nome":"Hastes Flexíveis Contonela C/75 Contonete","preco":2.6,"custo":1.56,"estoque":3,"categoria":"Higiene","barcode":"7898916237015","imagem":"","codigo":"7015"},{"id":194,"nome":"Hastes Flexíveis Topz C/75 Cotonete ","preco":3.49,"custo":1.95,"estoque":12,"categoria":"Higiene ","barcode":"7896004814162","imagem":"","codigo":"4162"},{"id":195,"nome":"Detergente Ypê Clear 500ML","preco":3.5,"custo":2.2,"estoque":9,"categoria":"Limpeza ","barcode":"7896098900253","imagem":"","codigo":""},{"id":196,"nome":"Detergente Ypê Maçã 500Ml","preco":3.5,"custo":2.2,"estoque":6,"categoria":"Limpeza ","barcode":"7896098900215","imagem":"","codigo":"0215"},{"id":197,"nome":"Detergente Ypê Clear Care 500ML","preco":3.5,"custo":2.2,"estoque":1,"categoria":"Limpeza","barcode":"7896098900277","imagem":"","codigo":"0277"},{"id":198,"nome":"Detergente Ypê Neutro 500ML","preco":3.5,"custo":2.2,"estoque":3,"categoria":"Limpeza","barcode":"7896098900208","imagem":"","codigo":"0208"},{"id":199,"nome":"Detergente Minuano Neutro 500ML","preco":3,"custo":2,"estoque":9,"categoria":"Limpeza ","barcode":"7897664130036","imagem":"","codigo":"0036"},{"id":200,"nome":"Detergente Candura Neutro 500ML","preco":2.75,"custo":1.6,"estoque":1,"categoria":"Limpeza ","barcode":"7896105501022","imagem":"","codigo":"1022"},{"id":201,"nome":"Detergente Candura Clear 500ML","preco":2.75,"custo":1.6,"estoque":11,"categoria":"Limpeza ","barcode":"7896105501060","imagem":"","codigo":"1060"},{"id":202,"nome":"Desinfetante Pinho Lavanda Ypê 500ML","preco":4.5,"custo":2.97,"estoque":6,"categoria":"Limpeza ","barcode":"7896098900628","imagem":"","codigo":"0628"},{"id":203,"nome":"Desinfetante Bak Floral Ypê 500ML","preco":6.5,"custo":3.78,"estoque":3,"categoria":"Limpeza","barcode":"7896098903612","imagem":"","codigo":"3612"},{"id":204,"nome":"Lava Roupas Primavera Tixan Ypê 400G","preco":7.5,"custo":4.7,"estoque":11,"categoria":"Limpeza ","barcode":"7896098909720","imagem":"","codigo":"9720"},{"id":205,"nome":"Lava Roupas Primavera Tixan 800G","preco":13,"custo":8.59,"estoque":6,"categoria":"Limpeza","barcode":"7896098909744","imagem":"","codigo":"9744"},{"id":206,"nome":"Lava Roupa Maciez Tixan 800G","preco":13,"custo":8.59,"estoque":1,"categoria":"Limpeza ","barcode":"","imagem":"","codigo":""},{"id":207,"nome":"Sabão Glicerinado Neutro Ypê ","preco":4.5,"custo":2.55,"estoque":8,"categoria":"Limpeza ","barcode":"7896098905906","imagem":"","codigo":"5906"},{"id":208,"nome":"Sabão Glicerinado Multiativo Ypê 160G","preco":4.5,"custo":2.55,"estoque":12,"categoria":"Limpeza ","barcode":"7896098905937","imagem":"","codigo":"5937"},{"id":209,"nome":"Multiuso Limpol Bom Bril 500ML","preco":7,"custo":4.9,"estoque":6,"categoria":"Limpeza ","barcode":"7891022860580","imagem":"","codigo":"0580"},{"id":210,"nome":"Multiuso + Bicarbonato Luar 500ML","preco":4.2,"custo":2.9,"estoque":2,"categoria":"Limpeza ","barcode":"7898650860418","imagem":"","codigo":"0418"},{"id":211,"nome":"Desengordurante Cozinha Cif 500ML","preco":17.99,"custo":11.9,"estoque":2,"categoria":"Limpeza ","barcode":"7891150071643","imagem":"","codigo":"1643"},{"id":212,"nome":"Neutralizado de Odores Bom Ar Campos de Lavanda 360ML ","preco":17.9,"custo":11.8,"estoque":3,"categoria":"Limpeza ","barcode":"7891035325595","imagem":"","codigo":"5595"},{"id":213,"nome":"Álcool 42% Safra 1L","preco":8.5,"custo":4.8,"estoque":11,"categoria":"Limpeza","barcode":"898840563966","imagem":"","codigo":"3966"},{"id":214,"nome":"Amaciante Paixão Sedutora Urca 2L","preco":8.3,"custo":5.8,"estoque":4,"categoria":"Limpeza ","barcode":"7896056401129","imagem":"","codigo":"1129"},{"id":215,"nome":"Amaciante Primavera Ypê 2L","preco":12,"custo":7.99,"estoque":2,"categoria":"Limpeza ","barcode":"7896098902417","imagem":"","codigo":"2417"},{"id":216,"nome":"Amaciante Intenso Ypê 2L","preco":12,"custo":7.99,"estoque":4,"categoria":"Limpeza ","barcode":"7896098903032","imagem":"","codigo":"3032"},{"id":217,"nome":"Água Sanitária Candura 1L","preco":4.5,"custo":2.6,"estoque":2,"categoria":"Limpeza","barcode":"7896105500018","imagem":"","codigo":"0018"},{"id":218,"nome":"Água Sanitária Candura 2L","preco":6.99,"custo":3.8,"estoque":4,"categoria":"Limpeza ","barcode":"7896105500094","imagem":"","codigo":"0094"},{"id":219,"nome":"Água Sanitária Triex 2L","preco":5.99,"custo":2.99,"estoque":8,"categoria":"Limpeza","barcode":"5890527702663","imagem":"","codigo":"2663"},{"id":220,"nome":"Rosquinha Leite Panco 350G","preco":8.9,"custo":6.13,"estoque":6,"categoria":"Biscoitos","barcode":"7891203063489","imagem":"","codigo":"3489"},{"id":221,"nome":"Rosquinha de Coco Panco 350G","preco":6.9,"custo":4.72,"estoque":6,"categoria":"Biscoitos","barcode":"7891203063465","imagem":"","codigo":"3465"},{"id":222,"nome":"Pão de Forma Premium Panco 500G","preco":11,"custo":7.38,"estoque":4,"categoria":"Mercearia ","barcode":"7891203010056","imagem":"","codigo":"0056"},{"id":223,"nome":"Rosquinha de Leite Panco 500G","preco":11.9,"custo":8.21,"estoque":3,"categoria":"Biscoitos","barcode":"7891203021151","imagem":"","codigo":"1151"},{"id":224,"nome":"Rosquinha de Coco Panco 500G","preco":9.6,"custo":6.59,"estoque":2,"categoria":"Biscoitos","barcode":"7891203021106","imagem":"","codigo":"1106"},{"id":225,"nome":"Rosquinha de Chocolate Panco 500G","preco":11.9,"custo":7.75,"estoque":6,"categoria":"Biscoitos","barcode":"7891203021168","imagem":"","codigo":"1168"},{"id":226,"nome":"Biscoito Cream Cracker 200G Panco ","preco":5.9,"custo":3.34,"estoque":6,"categoria":"Biscoitos ","barcode":"7891203020765","imagem":"","codigo":"0765"},{"id":227,"nome":"Pão de Mel C/Chocolate 200G Panco ","preco":11.99,"custo":7.04,"estoque":4,"categoria":"Biscoitos","barcode":"7891203020260","imagem":"","codigo":"0260"},{"id":228,"nome":"Biscoito Morango Panco 140G","preco":4,"custo":2.31,"estoque":15,"categoria":"Biscoitos ","barcode":"7891203063250","imagem":"","codigo":"3250"},{"id":229,"nome":"Biscoito Chocolate Panco 140G","preco":4,"custo":2.31,"estoque":15,"categoria":"Biscoitos ","barcode":"7891203063243","imagem":"","codigo":"3243"},{"id":230,"nome":"Rosquinha de Chocolate 500G Panco","preco":11.5,"custo":7.75,"estoque":0,"categoria":"Biscoitos ","barcode":"7891403021166","imagem":"","codigo":"1166"},{"id":231,"nome":"Biscoito Água e Sal Panco 200G","preco":5.9,"custo":3.34,"estoque":3,"categoria":"Biscoitos","barcode":"7891203050526","imagem":"","codigo":"0526"},{"id":232,"nome":"Biscoito Sequilhinho 350G Panco","preco":10.9,"custo":7.16,"estoque":4,"categoria":"Biscoitos","barcode":"7891203063519","imagem":"","codigo":"3519"},{"id":233,"nome":"Cerveja Crystal 350ML Lata","preco":3.5,"custo":2.29,"estoque":28,"categoria":"Bebidas","barcode":"7897395060107","imagem":"","codigo":"0107"},{"id":234,"nome":"Salgadinho Cebola y Salsa Fritop 200G","preco":8.99,"custo":5.75,"estoque":5,"categoria":"Salgadinhos ","barcode":"","imagem":"","codigo":"2366"},{"id":235,"nome":"Cerveja Skol 350ML Lata ","preco":5,"custo":2.99,"estoque":5,"categoria":"Cervejas","barcode":"7891149200504","imagem":"","codigo":""},{"id":236,"nome":"Japira Limão 500ML Corote ","preco":5,"custo":2.49,"estoque":10,"categoria":"Bebidas","barcode":"7897507402344","imagem":"","codigo":"2344"},{"id":237,"nome":"Sminorff Ice Limão 275ML","preco":10,"custo":5.99,"estoque":5,"categoria":"Bebidas","barcode":"7893218003603","imagem":"","codigo":"3606"},{"id":238,"nome":"Askov Ice Blueberry 275ML","preco":8,"custo":4.99,"estoque":2,"categoria":"Bebidas","barcode":"7896092503740","imagem":"","codigo":""},{"id":239,"nome":"Askov Ice Limão 275ML","preco":8,"custo":4.99,"estoque":2,"categoria":"Bebidas","barcode":"7896092502378","imagem":"","codigo":"2378"},{"id":240,"nome":"Redebull Tradicional 250ML","preco":12,"custo":7,"estoque":21,"categoria":"Bebidas","barcode":"611269991000","imagem":"","codigo":""},{"id":241,"nome":"Monster Tradicional 473ML","preco":12,"custo":8,"estoque":8,"categoria":"Bebidas","barcode":"070847022015","imagem":"","codigo":"2015"},{"id":242,"nome":"Baly Tropical 473ML","preco":8,"custo":3.99,"estoque":5,"categoria":"Bebidas","barcode":"888484664273","imagem":"","codigo":"4273"},{"id":243,"nome":"Baly Melancia 473ML ","preco":8,"custo":3.99,"estoque":10,"categoria":"Bebidas","barcode":"7898080664402","imagem":"","codigo":"4402"},{"id":244,"nome":"Baly Maçã 473ML Energético","preco":8,"custo":3.99,"estoque":4,"categoria":"Bebidas","barcode":"7898080664587","imagem":"","codigo":"4587"},{"id":245,"nome":"TNT Tradicional 473ML ","preco":10,"custo":5.99,"estoque":3,"categoria":"Bebidas ","barcode":"7897395031626","imagem":"","codigo":"1626"},{"id":246,"nome":"Draft 600ML","preco":12.5,"custo":7.5,"estoque":5,"categoria":"Bebidas","barcode":"7896494207314","imagem":"","codigo":"7314"},{"id":247,"nome":"Monster Absolute Zero 473ML","preco":12,"custo":8,"estoque":2,"categoria":"Bebidas","barcode":"070847022305","imagem":"","codigo":"2305"},{"id":248,"nome":"Chocolate Branco Garoto 80G","preco":11.4,"custo":6.85,"estoque":12,"categoria":"Doces ","barcode":"7891008125214","imagem":"","codigo":"5214"},{"id":249,"nome":"Chocolate ao Leite Garoto 80G","preco":11.4,"custo":6.85,"estoque":15,"categoria":"Doces","barcode":"7891008123975","imagem":"","codigo":"3975"},{"id":250,"nome":"Baton Garoto 16G","preco":2.5,"custo":1.44,"estoque":20,"categoria":"Doces ","barcode":"78912359","imagem":"","codigo":"2359"},{"id":251,"nome":"Suco Fruvale Frutas Cítricas 300ML","preco":3,"custo":1.59,"estoque":8,"categoria":"Bebidas","barcode":"7897507404270","imagem":"","codigo":"4270"},{"id":252,"nome":"Guaraná Antarctica 200ML","preco":3,"custo":1.59,"estoque":2,"categoria":"Bebidas","barcode":"7891991014908","imagem":"","codigo":"4908"},{"id":253,"nome":"ITI Laranja 2L","preco":7.5,"custo":4.85,"estoque":9,"categoria":"Bebidas","barcode":"7898377662487","imagem":"","codigo":"2487"},{"id":254,"nome":"Xereta Maçã 2L","preco":6.5,"custo":3.79,"estoque":4,"categoria":"Bebidas ","barcode":"896480300132","imagem":"","codigo":"0132"},{"id":255,"nome":"Fanta Laranja 2L","preco":12,"custo":8,"estoque":4,"categoria":"Bebidas","barcode":"","imagem":"","codigo":"1515"},{"id":256,"nome":"ITI Lemon Ice 2L","preco":7.5,"custo":4.85,"estoque":12,"categoria":"Bebidas","barcode":"7898377662463","imagem":"","codigo":"2463"},{"id":257,"nome":"Xereta Guaraná 2L","preco":6.5,"custo":3.79,"estoque":2,"categoria":"Bebidas ","barcode":"7896186300118","imagem":"","codigo":"0118"},{"id":258,"nome":"Sukita Laranja ","preco":7.5,"custo":5.8,"estoque":5,"categoria":"Bebidas","barcode":"7891149440801","imagem":"","codigo":"0801"},{"id":259,"nome":"ITI Cola 2L","preco":7.5,"custo":4.85,"estoque":8,"categoria":"Bebidas","barcode":"7898377662401","imagem":"","codigo":"2401"},{"id":260,"nome":"ITI Guaraná 2L","preco":7.5,"custo":4.79,"estoque":8,"categoria":"Bebidas","barcode":"7898377662425","imagem":"","codigo":"2425"},{"id":261,"nome":"Suco Del Valle Laranja 1,5L","preco":8,"custo":5.4,"estoque":4,"categoria":"Bebidas ","barcode":"7894900556063","imagem":"","codigo":"6063"},{"id":262,"nome":"Suco Del Valle Uva 1,5L","preco":8,"custo":5.4,"estoque":5,"categoria":"Bebidas","barcode":"7894900550061","imagem":"","codigo":"0061"},{"id":263,"nome":"Flying Horse 2L ","preco":12,"custo":8,"estoque":2,"categoria":"Bebidas ","barcode":"7898132844493","imagem":"","codigo":"4493"},{"id":264,"nome":"Baly Maçã 2L","preco":13,"custo":7.99,"estoque":5,"categoria":"Bebidas","barcode":"7898080664563","imagem":"","codigo":""},{"id":265,"nome":"Fanta Laranja Retornável 2L","preco":9,"custo":6.64,"estoque":6,"categoria":"Bebidas ","barcode":"7894900034219","imagem":"","codigo":"4219"},{"id":266,"nome":"Coca Cola Original 2L","preco":13,"custo":9.25,"estoque":5,"categoria":"Bebidas","barcode":"7894900027013","imagem":"","codigo":"7013"},{"id":267,"nome":"Brahma Lata 350ML","preco":5,"custo":3.05,"estoque":17,"categoria":"Cervejas","barcode":"7891149010509","imagem":"","codigo":"0509"},{"id":268,"nome":"Askov Ice Maracujá 275ML","preco":8,"custo":4.99,"estoque":3,"categoria":"Bebidas","barcode":"7896092503306","imagem":"","codigo":"3306"},{"id":269,"nome":"Monster Mango Loco 473ML","preco":12,"custo":8,"estoque":5,"categoria":"Bebidas","barcode":"070847033301","imagem":"","codigo":"3301"},{"id":270,"nome":"Baly Melancia 2L","preco":13,"custo":8,"estoque":5,"categoria":"Bebidas","barcode":"7898080664389","imagem":"","codigo":"4389"},{"id":271,"nome":"Coca Cola Retornável 2L","preco":9,"custo":7.55,"estoque":9,"categoria":"Bebidas ","barcode":"7894900014211","imagem":"","codigo":"4211"},{"id":272,"nome":"Geladinho Americano ","preco":0.5,"custo":0.29,"estoque":200,"categoria":"Sorvetes","barcode":"7896704100015","imagem":"","codigo":"0015"},{"id":273,"nome":"Fanta 200ML ","preco":3,"custo":1.69,"estoque":24,"categoria":"Bebidas ","barcode":"78936478","imagem":"","codigo":"6478"}],"clientes":[{"id":3,"nome":"Vó Vera","telefone":"","limite":700,"saldo":32.5,"endereco":"","obs":"","aniversario":""}],"vendas":[{"id":1,"data":"2026-03-09T19:35:56.461Z","itens":[{"id":12,"nome":"Macarrão Instantâneo Lámen Galinha Caipira Nissin Miojo 85g","qty":2,"preco":3.5}],"subtotal":7,"desconto":0,"total":7,"liquido":6.9657,"taxaValor":0.0343,"pagamento":"pix","clienteId":null},{"id":2,"data":"2026-03-13T00:41:25.618Z","itens":[{"id":1,"nome":"Coca-Cola 350ml Original ","qty":1,"preco":5}],"subtotal":5,"desconto":0,"total":5,"liquido":5,"taxaValor":0,"pagamento":"fiado","clienteId":3,"cancelada":true},{"id":3,"data":"2026-03-15T15:49:48.458Z","itens":[{"id":183,"nome":"Desodorante Rosas e Amêndoas Skala 60ML","qty":1,"preco":11}],"subtotal":11,"desconto":0,"total":11,"liquido":11,"taxaValor":0,"pagamento":"dinheiro","clienteId":null},{"id":4,"data":"2026-03-16T15:18:26.395Z","itens":[{"id":248,"nome":"Chocolate Branco Garoto 80G","qty":1,"preco":11.4},{"id":14,"nome":"Creme de Leite Piracanjuba 200g","qty":1,"preco":3.95}],"subtotal":15.350000000000001,"desconto":0,"total":15.350000000000001,"liquido":14.752885000000001,"taxaValor":0.5971150000000005,"pagamento":"credito","clienteId":null},{"id":5,"data":"2026-03-16T16:13:52.669Z","itens":[{"id":250,"nome":"Baton Garoto 16G","qty":1,"preco":2.5}],"subtotal":2.5,"desconto":0,"total":2.5,"liquido":2.5,"taxaValor":0,"pagamento":"dinheiro","clienteId":null},{"id":6,"data":"2026-03-16T18:16:43.858Z","itens":[{"id":28,"nome":"Café Caboclo 250G","qty":1,"preco":17.5}],"subtotal":17.5,"desconto":0,"total":17.5,"liquido":17.20775,"taxaValor":0.29224999999999923,"pagamento":"debito","clienteId":null},{"id":7,"data":"2026-03-16T18:17:00.831Z","itens":[{"id":43,"nome":"Café Moraes 500G","qty":1,"preco":32.5}],"subtotal":32.5,"desconto":0,"total":32.5,"liquido":32.5,"taxaValor":0,"pagamento":"fiado","clienteId":3},{"id":8,"data":"2026-03-16T20:51:12.097Z","itens":[{"id":44,"nome":"Pitu Lata 350ML","qty":8,"preco":8}],"subtotal":64,"desconto":0,"total":64,"liquido":64,"taxaValor":0,"pagamento":"dinheiro","clienteId":null}],"compras":[{"id":1,"data":"2026-03-11T20:53:35.281Z","fornecedor":"Avant Distribuidora","itens":[{"id":74,"nome":"Molho de Tomate Trad Fugini 300G","qty":27,"custo":1.29},{"id":73,"nome":"Mini Bolo Marshmallow y Morango Animal","qty":15,"custo":1.19},{"id":72,"nome":"Mini Bolo Brigadeiro Animal","qty":15,"custo":1.19}],"total":70.52999999999999},{"id":2,"data":"2026-03-11T21:01:58.612Z","fornecedor":"Avant Distribuidora","itens":[{"id":75,"nome":"Colorífico 97G Marata","qty":10,"custo":1.29}],"total":12.9},{"id":3,"data":"2026-03-11T21:19:57.561Z","fornecedor":"Avant Distribuidora ","itens":[{"id":76,"nome":"Bebida Láctea Shefa Chocolate 200ml","qty":27,"custo":1.05}],"total":28.35},{"id":4,"data":"2026-03-11T21:33:45.945Z","fornecedor":"Avant Distribuidora ","fornecedorId":2,"itens":[{"id":74,"nome":"Molho de Tomate Trad Fugini 300G","qty":9,"custo":1.29}],"total":11.61,"notaFiscal":"","obs":"","cancelada":false},{"id":5,"data":"2026-03-15T16:50:22.376Z","fornecedor":"Panco","fornecedorId":6,"itens":[{"id":220,"nome":"Rosquinha Leite Panco 350G","qty":6,"custo":6.13},{"id":221,"nome":"Rosquinha de Coco Panco","qty":6,"custo":4.72},{"id":223,"nome":"Rosquinha de Leite Panco 500G","qty":3,"custo":8.21},{"id":224,"nome":"Rosquinha de Coco Panco 500G","qty":3,"custo":6.59},{"id":225,"nome":"Rosquinha de Chocolate 500G","qty":6,"custo":7.75},{"id":231,"nome":"Biscoito Água e Sal Panco 200G","qty":3,"custo":3.34},{"id":226,"nome":"Biscoito Cream Cracker 200G Panco ","qty":6,"custo":3.34},{"id":232,"nome":"Biscoito Sequilhinho 350G Panco","qty":4,"custo":7.16},{"id":229,"nome":"Biscoito Chocolate Panco 140G","qty":15,"custo":2.31},{"id":228,"nome":"Biscoito Morango Panco 140G","qty":15,"custo":2.31},{"id":227,"nome":"Pão de Mel C/Chocolate 200G Panco ","qty":4,"custo":7.04},{"id":222,"nome":"Pão de Forma Premium Panco","qty":4,"custo":7.38}],"total":341.68,"notaFiscal":"","obs":"","cancelada":false},{"id":6,"data":"2026-03-16T16:18:21.644Z","fornecedor":"Esperança ","fornecedorId":7,"itens":[{"id":271,"nome":"Coca Cola Retornável 2L","qty":9,"custo":7.55}],"total":67.95,"notaFiscal":"","obs":"","cancelada":false},{"id":7,"data":"2026-03-16T17:56:30.263Z","fornecedor":"Spani ","fornecedorId":8,"itens":[{"id":273,"nome":"Fanta 200ML ","qty":24,"custo":1.69},{"id":272,"nome":"Geladinho Americano ","qty":200,"custo":0.29}],"total":98.56,"notaFiscal":"","obs":"","cancelada":false,"editadaEm":"2026-03-16T17:57:23.317Z"}],"fornecedores":[{"id":1,"nome":"Ambev","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":2,"nome":"Avant Distribuidora ","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":3,"nome":"Vila Nova","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":4,"nome":"Coca Cola","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":5,"nome":"Skimel","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":6,"nome":"Panco","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":7,"nome":"Esperança ","telefone":"","cnpj":"","email":"","produtos":"","obs":""},{"id":8,"nome":"Spani ","telefone":"","cnpj":"","email":"","produtos":"","obs":""}],"fiado":[{"id":1,"clienteId":3,"vendaId":2,"valor":5,"data":"2026-03-13T00:41:25.619Z","pago":true,"cancelado":true,"dataPagamento":"2026-03-13T00:47:36.632Z"},{"id":2,"clienteId":3,"vendaId":7,"valor":32.5,"data":"2026-03-16T18:17:00.831Z","pago":false}],"perdas":[{"id":1,"produtoId":224,"nome":"Rosquinha de Coco Panco 500G","qty":1,"custo":6.59,"motivo":"Erro operacional","obs":"Não veio","data":"2026-03-15T16:51:56.526Z"}],"taxas":{"pix":0.49,"credito":3.89,"debito":1.67},"nextId":{"produto":274,"cliente":4,"venda":9,"compra":8,"fiado":3,"fornecedor":9,"perda":2,"sangria":1,"despesa":1,"caixa":1,"contaPagar":1,"contaReceber":1},"sangrias":[],"despesas":[],"caixas":[],"contasPagar":[],"contasReceber":[]};
+// ── Backup embutido REMOVIDO na Fase 1 (segurança): o snapshot de produtos
+// de março/2026 ficava em texto claro no código público do GitHub Pages.
+// Os dados agora vêm só do Firestore, do localStorage ou do cookie —
+// nunca mais de um backup fixo dentro do código.
+
 
 // ── Cookie helpers (backup secundário) ──────────────────────────
 const COOKIE_KEY = "pdv_session_v1";
@@ -312,20 +363,20 @@ function loadData() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (!parsed.taxas) parsed.taxas = DEFAULT_TAXAS;
-      if ((parsed.produtos || []).length >= (USER_BACKUP.produtos || []).length) {
+      if (parsed.produtos && parsed.produtos.length > 0) {
         return trimCategorias({ ...defaultData, ...parsed });
       }
     }
   } catch (_) {}
   try {
     const fromCookie = loadCookie();
-    if (fromCookie && (fromCookie.produtos || []).length >= (USER_BACKUP.produtos || []).length) {
+    if (fromCookie && fromCookie.produtos && fromCookie.produtos.length > 0) {
       if (!fromCookie.taxas) fromCookie.taxas = DEFAULT_TAXAS;
       saveData({ ...defaultData, ...fromCookie });
       return trimCategorias({ ...defaultData, ...fromCookie });
     }
   } catch (_) {}
-  const initial = trimCategorias({ ...defaultData, ...USER_BACKUP });
+  const initial = trimCategorias({ ...defaultData });
   if (!initial.taxas) initial.taxas = DEFAULT_TAXAS;
   saveData(initial);
   return initial;
@@ -844,6 +895,7 @@ function pdvReducer(state, action) {
         fornecedores : cfg.fornecedores ?? state.fornecedores,
         taxas        : cfg.taxas        ?? state.taxas,
         nextId       : cfg.nextId       ?? state.nextId,
+        adminPinHash : cfg.adminPinHash ?? state.adminPinHash,
       };
       // Só retorna novo objeto se algo realmente mudou
       return deepEqual(next, state) ? state : next;
@@ -861,37 +913,51 @@ function pdvReducer(state, action) {
 // MAIN APP
 // ══════════════════════════════════════════════════════════════════
 // ── PIN helpers ─────────────────────────────────────────────────
-// djb2 hash: transforma o PIN em inteiro — o PIN nunca fica em texto plano
-// no sessionStorage nem é comparável via simples inspeção de variável.
+// Fase 1 (segurança): NENHUM PIN fica no código — nem em texto claro,
+// nem como hash, nem como token derivado dele. O hash djb2 do PIN fica
+// guardado no Firestore, no campo adminPinHash do documento pdv/config,
+// e só é lido depois do login anônimo do Firebase Auth (as regras do
+// Firestore negam leitura sem autenticação). Sem hash gravado, nenhum
+// PIN é aceito: a tela mostra a primeira configuração, onde o próprio
+// usuário cria o PIN (o hash é calculado na hora, no navegador).
+// AVISO HONESTO: djb2 de um PIN de 4 dígitos é reversível por força
+// bruta (só 10.000 combinações). Isso é "não tão exposto", como o dono
+// pediu — não é segurança máxima. Quem tiver acesso ao Firebase Console
+// consegue ver o hash; quem só abre o site, não vê mais o PIN no código.
+// djb2 hash: transforma o PIN em inteiro (mesmo algoritmo de antes,
+// para o hash gravado no Firestore continuar válido).
 function hashPin(pin) {
   let h = 5381;
   for (let i = 0; i < pin.length; i++) h = ((h << 5) + h) ^ pin.charCodeAt(i);
   return (h >>> 0).toString(36); // unsigned → base36
 }
-// Tokens armazenados por tipo de sessão
-const TOKEN_ADMIN = hashPin("8712") + ":admin";
-const TOKEN_DEMO  = hashPin("0000") + ":demo";
+// Token de sessão: só mantém a tela desbloqueada nesta aba do navegador.
+// NÃO é a proteção dos dados — a proteção real são as regras do Firestore
+// + o login anônimo. Por isso ele pode ser um valor fixo sem segredo.
+const TOKEN_SESSAO = "pdv:desbloqueado:v1";
 
-// Verifica o PIN de forma "constant-time" simples (evita early-exit timing)
-function pinValido(pin) {
-  const h = hashPin(pin);
-  const a = h + ":admin" === TOKEN_ADMIN;
-  const d = h + ":demo"  === TOKEN_DEMO;
-  return a ? "admin" : d ? "demo" : null;
+// Verifica o PIN digitado contra o hash guardado no Firestore.
+function pinValido(pin, hashGuardado) {
+  if (!hashGuardado) return null;
+  return hashPin(pin) === String(hashGuardado) ? "admin" : null;
 }
 
 function PDV() {
   const [desbloqueado, setDesbloqueado] = useState(() => {
     try {
-      const s = sessionStorage.getItem("pdv_auth");
-      return s === TOKEN_ADMIN || s === TOKEN_DEMO;
+      return sessionStorage.getItem("pdv_auth") === TOKEN_SESSAO;
     } catch (_) { return false; }
-  });
-  const [modoDemo, setModoDemo] = useState(() => {
-    try { return sessionStorage.getItem("pdv_auth") === TOKEN_DEMO; } catch (_) { return false; }
   });
   const [pinDigitado, setPinDigitado] = useState("");
   const [pinErro, setPinErro] = useState(false);
+  const [pinErroMsg, setPinErroMsg] = useState("PIN incorreto");
+  // Hash do PIN (lido do Firestore; null = ainda não configurado).
+  const [hashPinGuardado, setHashPinGuardado] = useState(null);
+  const [hashCarregado, setHashCarregado] = useState(false);
+  const [hashErro, setHashErro] = useState(false);
+  // etapaPin: "entrar" | "criar" | "confirmar" (primeira configuração)
+  const [etapaPin, setEtapaPin] = useState("entrar");
+  const [novoPin, setNovoPin] = useState("");
 
 // ── TODOS os hooks do app ficam aqui, ANTES de qualquer return condicional ──
   const [data, dispatch] = useReducer(pdvReducer, null, loadData);
@@ -915,6 +981,38 @@ function PDV() {
     [data.vendas]
   );
 
+  // ── PIN: lê o hash guardado no Firestore (ou no localStorage, em modo local)
+  // Antes de qualquer tentativa, para a tela saber se o PIN já existe ou
+  // se é a primeira configuração. Se a leitura falhar, NÃO oferece criar
+  // um PIN novo (evita sobrescrever o PIN do dono por erro de rede).
+  useEffect(() => {
+    let ativo = true;
+    const fb = window.FirebaseDB;
+    const lerHash = async () => {
+      try {
+        if (fb && fb.estaConfigurado() && fb.obterHashPin) {
+          const h = await fb.obterHashPin();
+          if (!ativo) return;
+          setHashPinGuardado(h || null);
+          if (!h) setEtapaPin("criar");
+        } else {
+          let h = null;
+          try { h = localStorage.getItem("pdv_pin_hash_v1"); } catch (_) {}
+          if (!ativo) return;
+          setHashPinGuardado(h || null);
+          if (!h) setEtapaPin("criar");
+        }
+      } catch (e) {
+        console.error("[PDV] Erro ao ler hash do PIN:", e);
+        if (ativo) setHashErro(true);
+      } finally {
+        if (ativo) setHashCarregado(true);
+      }
+    };
+    lerHash();
+    return () => { ativo = false; };
+  }, []);
+
   // ── Firebase — fbStatus: "local" | "conectado" | "erro"
   const [fbStatus, setFbStatus] = useState("local");
 
@@ -929,6 +1027,7 @@ function PDV() {
 
     fb.carregar().then((fbData) => {
       if (fbData && fbData.produtos) {
+        if (fbData.adminPinHash) { setHashPinGuardado(fbData.adminPinHash); setEtapaPin("entrar"); }
         const merged = { ...defaultData, ...fbData };
         saveData(merged);
         // Ação explícita: origem = Firebase (não usuário)
@@ -1031,7 +1130,8 @@ function PDV() {
       !deepEqual(prev.clientes,     next.clientes)     ||
       !deepEqual(prev.fornecedores, next.fornecedores) ||
       !deepEqual(prev.taxas,        next.taxas)        ||
-      !deepEqual(prev.nextId,       next.nextId);
+      !deepEqual(prev.nextId,       next.nextId)       ||
+      !deepEqual(prev.adminPinHash, next.adminPinHash);
 
     if (configMudou) fb.salvarConfig(next);
 
@@ -1092,7 +1192,6 @@ function PDV() {
   };
 
   const update = useCallback((fn) => {
-    if (modoDemo) return; // modo demo — não salva nada
     // Dispatch com tipo explícito → rastreável no React DevTools
     dispatch({
       type: PDV_ACTIONS.USER_PATCH,
@@ -1103,7 +1202,7 @@ function PDV() {
         return next;
       },
     });
-  }, [diffSync, modoDemo]);
+  }, [diffSync]);
 
   const nextId = (key) => {
     let id;
@@ -1125,21 +1224,62 @@ function PDV() {
     { key: "taxas", label: "Taxas", icon: icons.taxas },
   ];
 
+  const desbloquear = () => {
+    try { sessionStorage.setItem("pdv_auth", TOKEN_SESSAO); } catch (_) {}
+    setDesbloqueado(true);
+  };
+
+  const mostrarErroPin = (msg) => {
+    setPinErroMsg(msg || "PIN incorreto");
+    setPinErro(true);
+    setPinDigitado("");
+    setTimeout(() => setPinErro(false), 1500);
+  };
+
   const tentarPin = (pin) => {
-    if (pin.length < 4) return;
-    const tipo = pinValido(pin);
-    if (tipo === "admin") {
-      try { sessionStorage.setItem("pdv_auth", TOKEN_ADMIN); } catch (_) {}
-      setModoDemo(false);
-      setDesbloqueado(true);
-    } else if (tipo === "demo") {
-      try { sessionStorage.setItem("pdv_auth", TOKEN_DEMO); } catch (_) {}
-      setModoDemo(true);
-      setDesbloqueado(true);
-    } else {
-      setPinErro(true);
+    if (pin.length < 4 || !hashCarregado || hashErro) return;
+    // Primeira configuração: cria o PIN (2 passos: criar + confirmar).
+    if (etapaPin === "criar") {
+      setNovoPin(pin);
       setPinDigitado("");
-      setTimeout(() => setPinErro(false), 1000);
+      setEtapaPin("confirmar");
+      return;
+    }
+    if (etapaPin === "confirmar") {
+      if (pin !== novoPin) {
+        setNovoPin("");
+        setEtapaPin("criar");
+        mostrarErroPin("Os PINs não conferem — crie novamente");
+        return;
+      }
+      const hash = hashPin(pin);
+      const fb = window.FirebaseDB;
+      const gravar = (async () => {
+        if (fb && fb.estaConfigurado() && fb.definirHashPin) {
+          await fb.definirHashPin(hash);
+        } else {
+          try { localStorage.setItem("pdv_pin_hash_v1", hash); } catch (_) {}
+        }
+      })();
+      gravar.then(() => {
+        setHashPinGuardado(hash);
+        setNovoPin("");
+        setEtapaPin("entrar");
+        desbloquear();
+      }).catch((e) => {
+        console.error("[PDV] Erro ao gravar hash do PIN:", e);
+        setNovoPin("");
+        setEtapaPin("criar");
+        mostrarErroPin("Não foi possível salvar o PIN — tente novamente");
+      });
+      return;
+    }
+    // Uso normal: compara com o hash guardado no Firestore.
+    if (!hashPinGuardado) { mostrarErroPin("PIN ainda não configurado"); return; }
+    if (pinValido(pin, hashPinGuardado)) {
+      desbloquear();
+    } else {
+      mostrarErroPin("PIN incorreto");
     }
   };
 
@@ -1149,7 +1289,7 @@ function PDV() {
         <div style={{ background: "#161923", borderRadius: 20, padding: 36, width: "100%", maxWidth: 320, textAlign: "center", border: "1px solid #22263a" }}>
           <div style={{ fontSize: 40, marginBottom: 8 }}>🔒</div>
           <div style={{ fontSize: 20, fontWeight: 700, color: "#e8eaf0", marginBottom: 4 }}>PDV Pro</div>
-          <div style={{ fontSize: 13, color: "#6b7499", marginBottom: 28 }}>Digite o PIN para acessar</div>
+          <div style={{ fontSize: 13, color: "#6b7499", marginBottom: 28 }}>{!hashCarregado ? "Carregando…" : hashErro ? "Não foi possível carregar a configuração do PIN — verifique a conexão e recarregue a página" : etapaPin === "criar" ? "Primeira configuração — crie um PIN de 4 dígitos" : etapaPin === "confirmar" ? "Digite o PIN novamente para confirmar" : "Digite o PIN para acessar"}</div>
           <div style={{ display: "flex", justifyContent: "center", gap: 12, marginBottom: 28 }}>
             {[0,1,2,3].map(i => (
               <div key={i} style={{ width: 18, height: 18, borderRadius: "50%",
@@ -1175,7 +1315,7 @@ function PDV() {
               ⌫
             </button>
           </div>
-          {pinErro && <div style={{ color: "#e05260", fontSize: 13, fontWeight: 600 }}>PIN incorreto</div>}
+          {pinErro && <div style={{ color: "#e05260", fontSize: 13, fontWeight: 600 }}>{pinErroMsg}</div>}
         </div>
       </div>
     );
@@ -1313,19 +1453,8 @@ function PDV() {
         </div>
       )}
 
-      {/* Banner modo demo */}
-      {modoDemo && (
-        <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 999, background: "#2e1a08", borderBottom: "2px solid #f0b429", padding: "6px 16px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 12, color: "#f0b429", fontWeight: 600 }}>⚠️ Modo demonstração — alterações não são salvas</span>
-          <button onClick={() => { try { sessionStorage.removeItem("pdv_auth"); } catch (_) {} setDesbloqueado(false); setModoDemo(false); }}
-            style={{ background: "none", border: "1px solid #f0b42966", color: "#f0b429", borderRadius: 6, padding: "3px 10px", fontSize: 11, cursor: "pointer" }}>
-            Sair
-          </button>
-        </div>
-      )}
-
       {/* Sidebar */}
-      <div className="sidebar" style={modoDemo ? { top: 34 } : {}}>
+      <div className="sidebar">
         <div style={{ marginBottom: 24, paddingLeft: 4 }}>
           <div style={{ fontSize: 18, fontWeight: 700, color: "#4f8ef7", letterSpacing: -0.5 }}>⚡ PDV Pro</div>
           <div style={{ fontSize: 11, color: "#6b7499", marginTop: 2 }}>Sistema de Vendas</div>
@@ -1399,7 +1528,7 @@ function PDV() {
       </div>
 
       {/* Content */}
-      <div className="main-content" style={{ paddingBottom: 80, paddingTop: modoDemo ? 58 : undefined }}>
+      <div className="main-content" style={{ paddingBottom: 80 }}>
         {aba === "caixa" && <AbaCaixa data={data} update={update} onCarrinhoChange={setCarrinhoCount} />}
         {aba === "estoque" && <AbaEstoque data={data} update={update} />}
         {aba === "fiado" && <AbaFiado data={data} update={update} />}
